@@ -25,6 +25,8 @@ test("server-renders the Cubefall game shell and metadata", async () => {
   assert.match(html, /生成新世界/);
   assert.match(html, /触屏操作模式/);
   assert.match(html, /选择石镐/);
+  assert.match(html, /选择石剑/);
+  assert.match(html, /选择营火/);
   assert.match(html, /og:image/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 });
@@ -37,4 +39,7 @@ test("exposes accessible controls for the survival loop", async () => {
   assert.match(html, /aria-label="触屏操作模式"/);
   assert.match(html, /aria-pressed="true"/);
   assert.match(html, /aria-label="打开工作台"/);
+  assert.match(html, /aria-label="关闭音效"/);
+  assert.match(html, />攻击<\/button>/);
+  assert.match(html, /aria-label="使用附近物件"/);
 });

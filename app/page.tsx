@@ -4,16 +4,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_INVENTORY,
   DEFAULT_SPAWN,
+  PICKAXE_MAX_DURABILITY,
   SAVE_KEY_V2,
   SAVE_KEY_V3,
-  TOOL_MAX_DURABILITY,
+  SAVE_KEY_V4,
+  SWORD_MAX_DURABILITY,
   WORLD_SIZE,
   applyDeathPenalty,
+  attackMob,
   craftItem,
+  createDefaultMobs,
   decodeSave,
   findSafeSpawn,
   generateWorld,
+  getMobDrop,
+  isNight,
   mineTile,
+  nextWeather,
   placeItem,
   seededNoise,
   type BlockId,
@@ -21,14 +28,17 @@ import {
   type GameStats,
   type Inventory,
   type ItemId,
-  type SaveGameV3,
+  type MobState,
+  type SaveGameV4,
   type Terrain,
   type Tile,
   type ToolState,
+  type WeatherState,
+  type WorldDrop,
 } from "./game-rules";
 
-type Mob = { id: number; x: number; y: number; dx: number; dy: number; kind: "slime" | "boar" };
 type PolygonHit = { x: number; y: number; points: [number, number][] };
+type TouchMode = "mine" | "place" | "attack";
 
 const TILE_W = 54;
 const TILE_H = 28;
@@ -49,7 +59,16 @@ const HOTBAR_ITEMS: { id: ItemId; name: string; color: string; side: string; gly
   ...BLOCKS.map((block, index) => ({ ...block, key: String(index + 1) })),
   { id: "torch", name: "火把", color: "#e8a738", side: "#8b5b2b", glyph: "†", key: "9" },
   { id: "stone_pickaxe", name: "石镐", color: "#8a918e", side: "#4d5552", glyph: "⚒", key: "0" },
+  { id: "stone_sword", name: "石剑", color: "#a7adab", side: "#555e5b", glyph: "†", key: "Q" },
+  { id: "campfire", name: "营火", color: "#d96931", side: "#734026", glyph: "♨", key: "" },
+  { id: "bed", name: "旅行床", color: "#b65e55", side: "#693b38", glyph: "▰", key: "" },
+  { id: "cooked_meat", name: "烤肉", color: "#a9573b", side: "#643326", glyph: "●", key: "E" },
 ];
+
+const ITEM_NAMES: Partial<Record<ItemId, string>> = Object.fromEntries([
+  ...HOTBAR_ITEMS.map((item) => [item.id, item.name]),
+  ["raw_meat", "生肉"], ["slime_gel", "史莱姆凝胶"], ["apple", "苹果"],
+]);
 
 const COLORS: Record<Terrain, { top: string; left: string; right: string }> = {
   grass: { top: "#78b83e", left: "#527d32", right: "#416a2c" },
@@ -93,37 +112,41 @@ export default function Home() {
   const targetRef = useRef<{ x: number; y: number; inRange: boolean } | null>(null);
   const selectedRef = useRef<ItemId>("grass");
   const inventoryRef = useRef<Inventory>({ ...DEFAULT_INVENTORY });
-  const toolRef = useRef<ToolState>({ stonePickaxeDurability: 0 });
+  const toolRef = useRef<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0 });
   const healthRef = useRef(10);
   const hungerRef = useRef(9);
-  const statsRef = useRef<GameStats>({ mined: 0, placed: 0, distance: 0 });
-  const mobsRef = useRef<Mob[]>([
-    { id: 1, x: 17, y: 18, dx: 0.25, dy: 0.15, kind: "slime" },
-    { id: 2, x: 24, y: 22, dx: -0.18, dy: 0.23, kind: "boar" },
-    { id: 3, x: 27, y: 16, dx: -0.2, dy: -0.16, kind: "slime" },
-  ]);
+  const statsRef = useRef<GameStats>({ mined: 0, placed: 0, distance: 0, kills: 0, cooked: 0 });
+  const mobsRef = useRef<MobState[]>(createDefaultMobs());
+  const dropsRef = useRef<WorldDrop[]>([]);
+  const weatherRef = useRef<WeatherState>({ kind: "clear", nextChangeAt: 72, lightning: 0 });
+  const audioRef = useRef<AudioContext | null>(null);
   const lastRef = useRef(0);
   const elapsedRef = useRef(42);
   const pendingDistanceRef = useRef(0);
   const lastStatsUiRef = useRef(0);
   const survivalTickRef = useRef(0);
+  const lastMobSpawnRef = useRef(0);
+  const lastLightningRef = useRef(0);
+  const lastPlayerAttackRef = useRef(0);
   const [started, setStarted] = useState(false);
   const [hasSave, setHasSave] = useState(false);
   const [paused, setPaused] = useState(false);
   const [crafting, setCrafting] = useState(false);
   const [guide, setGuide] = useState(true);
   const [dead, setDead] = useState(false);
-  const [touchMode, setTouchMode] = useState<"mine" | "place">("mine");
+  const [touchMode, setTouchMode] = useState<TouchMode>("mine");
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [selected, setSelected] = useState<ItemId>("grass");
   const [inventory, setInventory] = useState<Inventory>({ ...DEFAULT_INVENTORY });
-  const [tool, setTool] = useState<ToolState>({ stonePickaxeDurability: 0 });
+  const [tool, setTool] = useState<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0 });
   const [health, setHealth] = useState(10);
   const [hunger, setHunger] = useState(9);
   const [timeLabel, setTimeLabel] = useState("清晨 06:42");
   const [biome, setBiome] = useState("草甸群系");
+  const [weather, setWeather] = useState<WeatherState>({ kind: "clear", nextChangeAt: 72, lightning: 0 });
   const [positionLabel, setPositionLabel] = useState({ x: 20, y: 20, z: 4 });
   const [toast, setToast] = useState("世界种子 #7319 · 已生成");
-  const [stats, setStats] = useState<GameStats>({ mined: 0, placed: 0, distance: 0 });
+  const [stats, setStats] = useState<GameStats>({ mined: 0, placed: 0, distance: 0, kills: 0, cooked: 0 });
   const gameplayBlocked = paused || crafting || guide || dead;
 
   const selectedItem = useMemo(() => HOTBAR_ITEMS.find((item) => item.id === selected)!, [selected]);
@@ -165,10 +188,39 @@ export default function Home() {
     window.setTimeout(() => setToast((current) => (current === message ? "" : current)), 2100);
   }, []);
 
+  const syncWeather = useCallback((next: WeatherState) => {
+    weatherRef.current = next;
+    setWeather({ ...next });
+  }, []);
+
+  const playSound = useCallback((kind: "mine" | "place" | "attack" | "hurt" | "pickup" | "cook" | "thunder") => {
+    if (!soundEnabled) return;
+    try {
+      const context = audioRef.current ?? new AudioContext();
+      audioRef.current = context;
+      void context.resume();
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const settings = {
+        mine: [135, 0.055, "square"], place: [210, 0.06, "square"], attack: [92, 0.08, "sawtooth"],
+        hurt: [65, 0.13, "sawtooth"], pickup: [520, 0.08, "square"], cook: [330, 0.12, "triangle"],
+        thunder: [42, 0.42, "sawtooth"],
+      }[kind] as [number, number, OscillatorType];
+      oscillator.type = settings[2];
+      oscillator.frequency.setValueAtTime(settings[0], context.currentTime);
+      oscillator.frequency.exponentialRampToValueAtTime(Math.max(30, settings[0] * 0.72), context.currentTime + settings[1]);
+      gain.gain.setValueAtTime(kind === "thunder" ? 0.12 : 0.055, context.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + settings[1]);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start();
+      oscillator.stop(context.currentTime + settings[1]);
+    } catch { /* Audio is optional and can be blocked by the browser. */ }
+  }, [soundEnabled]);
+
   const persistGame = useCallback((notify = false) => {
     try {
-      const payload: SaveGameV3 = {
-        version: 3,
+      const payload: SaveGameV4 = {
+        version: 4,
         world: worldRef.current,
         player: playerRef.current,
         spawn: spawnRef.current,
@@ -178,8 +230,11 @@ export default function Home() {
         health: healthRef.current,
         hunger: hungerRef.current,
         elapsed: elapsedRef.current,
+        mobs: mobsRef.current,
+        drops: dropsRef.current,
+        weather: weatherRef.current,
       };
-      localStorage.setItem(SAVE_KEY_V3, JSON.stringify(payload));
+      localStorage.setItem(SAVE_KEY_V4, JSON.stringify(payload));
       if (notify) showToast("世界已保存到本机");
       return true;
     } catch {
@@ -190,7 +245,7 @@ export default function Home() {
 
   const saveGame = useCallback(() => persistGame(true), [persistGame]);
 
-  const applySave = useCallback((save: SaveGameV3) => {
+  const applySave = useCallback((save: SaveGameV4) => {
     worldRef.current = save.world;
     playerRef.current = { ...save.player, bob: 0 };
     spawnRef.current = { ...save.spawn };
@@ -200,13 +255,17 @@ export default function Home() {
     syncStats(() => save.stats);
     syncHealth(save.health);
     syncHunger(save.hunger);
+    mobsRef.current = save.mobs;
+    dropsRef.current = save.drops;
+    syncWeather(save.weather);
     setDead(save.health <= 0);
-  }, [syncHealth, syncHunger, syncInventory, syncStats, syncTool]);
+  }, [syncHealth, syncHunger, syncInventory, syncStats, syncTool, syncWeather]);
 
   const loadGame = useCallback(() => {
     let corruptFound = false;
     try {
       const candidates = [
+        { key: SAVE_KEY_V4, version: 4 },
         { key: SAVE_KEY_V3, migrated: false },
         { key: SAVE_KEY_V2, migrated: true },
       ];
@@ -220,9 +279,9 @@ export default function Home() {
             continue;
           }
           applySave(decoded.save);
-          if (decoded.migrated || candidate.migrated) {
-            localStorage.setItem(SAVE_KEY_V3, JSON.stringify(decoded.save));
-            showToast(corruptFound ? "新存档损坏，已从旧版备份恢复" : "旧存档已安全升级到 V3");
+          if (decoded.migrated || candidate.key !== SAVE_KEY_V4) {
+            localStorage.setItem(SAVE_KEY_V4, JSON.stringify(decoded.save));
+            showToast(corruptFound ? "新存档损坏，已从旧版备份恢复" : "旧存档已安全升级到 V4");
           } else {
             showToast("已继续上次的世界");
           }
@@ -244,14 +303,23 @@ export default function Home() {
     setSelected(id);
   }, []);
 
-  const eatApple = useCallback(() => {
+  const eatFood = useCallback(() => {
     const inv = inventoryRef.current;
-    if (inv.apple <= 0 || hungerRef.current >= 10) return showToast(inv.apple <= 0 ? "背包里没有苹果" : "你现在并不饿");
+    if (hungerRef.current >= 10) return showToast("你现在并不饿");
+    if (inv.cooked_meat > 0) {
+      syncInventory({ ...inv, cooked_meat: inv.cooked_meat - 1 });
+      syncHunger(hungerRef.current + 5);
+      syncHealth(healthRef.current + 2);
+      playSound("pickup");
+      return showToast("吃下烤肉 · 生命与饱食度恢复");
+    }
+    if (inv.apple <= 0) return showToast("背包里没有可食用的食物");
     syncInventory({ ...inv, apple: inv.apple - 1 });
     syncHunger(hungerRef.current + 3);
     syncHealth(healthRef.current + 1);
+    playSound("pickup");
     showToast("吃下苹果 · 饱食度恢复");
-  }, [showToast, syncHealth, syncHunger, syncInventory]);
+  }, [playSound, showToast, syncHealth, syncHunger, syncInventory]);
 
   const craft = useCallback((kind: CraftKind) => {
     const result = craftItem(kind, inventoryRef.current, toolRef.current);
@@ -260,9 +328,13 @@ export default function Home() {
       syncTool(result.tool);
       if (kind === "torch") selectItem("torch");
       if (kind === "pick") selectItem("stone_pickaxe");
+      if (kind === "sword") selectItem("stone_sword");
+      if (kind === "campfire") selectItem("campfire");
+      if (kind === "bed") selectItem("bed");
+      playSound("pickup");
     }
     showToast(result.message);
-  }, [selectItem, showToast, syncInventory, syncTool]);
+  }, [playSound, selectItem, showToast, syncInventory, syncTool]);
 
   const findHitAt = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -284,6 +356,70 @@ export default function Home() {
     return hit;
   }, [findHitAt]);
 
+  const resolveAttack = useCallback((target: MobState) => {
+    const now = performance.now();
+    if (now - lastPlayerAttackRef.current < 360) return false;
+    lastPlayerAttackRef.current = now;
+    const result = attackMob(target, selectedRef.current, inventoryRef.current, toolRef.current);
+    syncInventory(result.inventory);
+    syncTool(result.tool);
+    playSound("attack");
+    if (result.killed) {
+      const drop = getMobDrop(target.kind, seededNoise(target.id, elapsedRef.current, 41));
+      mobsRef.current = mobsRef.current.filter((mob) => mob.id !== target.id);
+      dropsRef.current.push({ id: Date.now() + target.id, x: target.x, y: target.y, item: drop.item, amount: drop.amount, bob: 0 });
+      syncStats((current) => ({ ...current, kills: current.kills + 1 }));
+      showToast(`${target.kind === "slime" ? "史莱姆" : "野猪"}被击败 · 掉落${ITEM_NAMES[drop.item]} ×${drop.amount}`);
+    } else {
+      mobsRef.current = mobsRef.current.map((mob) => mob.id === target.id ? result.mob : mob);
+      showToast(`造成 ${result.damage} 点伤害${result.toolBroke ? " · 石剑损坏" : ""}`);
+    }
+    return true;
+  }, [playSound, showToast, syncInventory, syncStats, syncTool]);
+
+  const attackNear = useCallback((worldX?: number, worldY?: number) => {
+    const originX = worldX ?? playerRef.current.x;
+    const originY = worldY ?? playerRef.current.y;
+    const target = mobsRef.current
+      .map((mob) => ({ mob, aimDistance: Math.hypot(mob.x - originX, mob.y - originY), playerDistance: Math.hypot(mob.x - playerRef.current.x, mob.y - playerRef.current.y) }))
+      .filter((entry) => entry.aimDistance <= (worldX === undefined ? 2.4 : 1.25) && entry.playerDistance <= 3.1)
+      .sort((a, b) => a.aimDistance - b.aimDistance)[0]?.mob;
+    if (!target) {
+      showToast("攻击范围内没有目标");
+      return false;
+    }
+    return resolveAttack(target);
+  }, [resolveAttack, showToast]);
+
+  const interactNearby = useCallback(() => {
+    let nearest: { x: number; y: number; tile: Tile; distance: number } | null = null;
+    for (let x = Math.max(0, Math.floor(playerRef.current.x - 2)); x <= Math.min(WORLD_SIZE - 1, Math.ceil(playerRef.current.x + 2)); x++) {
+      for (let y = Math.max(0, Math.floor(playerRef.current.y - 2)); y <= Math.min(WORLD_SIZE - 1, Math.ceil(playerRef.current.y + 2)); y++) {
+        const tile = worldRef.current[x][y];
+        const distance = Math.hypot(x - playerRef.current.x, y - playerRef.current.y);
+        if ((tile.object === "campfire" || tile.object === "bed") && distance <= 1.8 && (!nearest || distance < nearest.distance)) nearest = { x, y, tile, distance };
+      }
+    }
+    if (!nearest) return showToast("附近没有可以使用的营火或床");
+    if (nearest.tile.object === "campfire") {
+      if (inventoryRef.current.raw_meat <= 0) return showToast("需要生肉才能在营火上烹饪");
+      syncInventory({ ...inventoryRef.current, raw_meat: inventoryRef.current.raw_meat - 1, cooked_meat: inventoryRef.current.cooked_meat + 1 });
+      syncStats((current) => ({ ...current, cooked: current.cooked + 1 }));
+      playSound("cook");
+      return showToast("营火烹饪完成：烤肉 ×1");
+    }
+    spawnRef.current = { x: nearest.x, y: nearest.y };
+    if (isNight(elapsedRef.current)) {
+      elapsedRef.current = Math.ceil((elapsedRef.current + 0.001) / 180) * 180;
+      syncHunger(hungerRef.current - 1);
+      syncWeather({ kind: "clear", nextChangeAt: elapsedRef.current + 65, lightning: 0 });
+      playSound("pickup");
+      showToast("安睡至清晨 · 出生点已更新");
+    } else {
+      showToast("出生点已设置在旅行床旁");
+    }
+  }, [playSound, showToast, syncHunger, syncInventory, syncStats, syncWeather]);
+
   const performActionAt = useCallback((clientX: number, clientY: number, place: boolean) => {
     if (gameplayBlocked || !started) return;
     const hit = updateTargetAt(clientX, clientY);
@@ -300,21 +436,25 @@ export default function Home() {
       worldRef.current[hit.x][hit.y] = result.tile;
       syncInventory(result.inventory);
       syncStats((current) => ({ ...current, placed: current.placed + 1 }));
-      showToast(result.message);
+      playSound("place");
+      showToast(result.message.replace(String(selectedRef.current), ITEM_NAMES[selectedRef.current] || "物件"));
     } else {
+      const targetMob = mobsRef.current.find((mob) => Math.hypot(mob.x - hit.x, mob.y - hit.y) <= 1.1 && Math.hypot(mob.x - playerRef.current.x, mob.y - playerRef.current.y) <= 3.1);
+      if (targetMob) return resolveAttack(targetMob);
       const result = mineTile(tile, selectedRef.current, inventoryRef.current, toolRef.current);
       if (!result.ok) return showToast(result.message);
       worldRef.current[hit.x][hit.y] = result.tile;
       syncInventory(result.inventory);
       syncTool(result.tool);
       syncStats((current) => ({ ...current, mined: current.mined + 1 }));
-      const name = result.mined ? HOTBAR_ITEMS.find((item) => item.id === result.mined)?.name : "资源";
+      const name = result.mined ? ITEM_NAMES[result.mined] : "资源";
+      playSound("mine");
       showToast(result.message.replace(String(result.mined), name || "资源"));
     }
-  }, [gameplayBlocked, showToast, started, syncInventory, syncStats, syncTool, updateTargetAt]);
+  }, [gameplayBlocked, playSound, resolveAttack, showToast, started, syncInventory, syncStats, syncTool, updateTargetAt]);
 
   useEffect(() => {
-    const saved = localStorage.getItem(SAVE_KEY_V3) || localStorage.getItem(SAVE_KEY_V2);
+    const saved = localStorage.getItem(SAVE_KEY_V4) || localStorage.getItem(SAVE_KEY_V3) || localStorage.getItem(SAVE_KEY_V2);
     if (!saved) return;
     const timer = window.setTimeout(() => {
       setHasSave(true);
@@ -341,8 +481,11 @@ export default function Home() {
       keysRef.current.add(event.key.toLowerCase());
       if (event.key >= "1" && event.key <= "9") selectItem(HOTBAR_ITEMS[Number(event.key) - 1].id);
       if (event.key === "0") selectItem("stone_pickaxe");
+      if (event.key.toLowerCase() === "q") selectItem("stone_sword");
       if (event.key.toLowerCase() === "c") { keysRef.current.clear(); setCrafting(true); }
-      if (event.key.toLowerCase() === "e") eatApple();
+      if (event.key.toLowerCase() === "e") eatFood();
+      if (event.key.toLowerCase() === "f") attackNear();
+      if (event.key.toLowerCase() === "r") interactNearby();
     };
     const up = (event: KeyboardEvent) => keysRef.current.delete(event.key.toLowerCase());
     const clearKeys = () => keysRef.current.clear();
@@ -354,7 +497,7 @@ export default function Home() {
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", clearKeys);
     };
-  }, [crafting, dead, eatApple, gameplayBlocked, guide, persistGame, selectItem, started]);
+  }, [attackNear, crafting, dead, eatFood, gameplayBlocked, guide, interactNearby, persistGame, selectItem, started]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -418,23 +561,80 @@ export default function Home() {
         }
         p.bob = (vx || vy) ? Math.sin(now * 0.012) * 2 : 0;
 
+        const changedWeather = nextWeather(weatherRef.current, elapsedRef.current, seededNoise(Math.floor(elapsedRef.current / 12), 7, 93));
+        if (changedWeather !== weatherRef.current) {
+          syncWeather(changedWeather);
+          showToast(changedWeather.kind === "clear" ? "天空放晴了" : changedWeather.kind === "rain" ? "细雨开始落下" : "暴风雨正在逼近");
+        }
+        const dangerTime = isNight(elapsedRef.current) || weatherRef.current.kind === "storm";
+
         mobsRef.current.forEach((mob) => {
-          mob.x += mob.dx * dt;
-          mob.y += mob.dy * dt;
-          if (mob.x < 5 || mob.x > WORLD_SIZE - 5) mob.dx *= -1;
-          if (mob.y < 5 || mob.y > WORLD_SIZE - 5) mob.dy *= -1;
-          if (seededNoise(Math.floor(now / 1800), mob.id, 99) > 0.92) {
-            mob.dx += (seededNoise(mob.id, now, 3) - 0.5) * 0.06;
-            mob.dy += (seededNoise(now, mob.id, 5) - 0.5) * 0.06;
+          mob.attackCooldown = Math.max(0, mob.attackCooldown - dt);
+          mob.hitFlash = Math.max(0, mob.hitFlash - dt);
+          const distanceToPlayer = Math.hypot(p.x - mob.x, p.y - mob.y);
+          if (mob.kind === "slime" && (dangerTime || mob.hostile) && distanceToPlayer < 9) {
+            mob.hostile = true;
+            mob.dx = ((p.x - mob.x) / Math.max(0.1, distanceToPlayer)) * 0.78;
+            mob.dy = ((p.y - mob.y) / Math.max(0.1, distanceToPlayer)) * 0.78;
+            if (distanceToPlayer < 0.9 && mob.attackCooldown <= 0) {
+              mob.attackCooldown = 1.45;
+              syncHealth(healthRef.current - 1);
+              playSound("hurt");
+              showToast("史莱姆对你造成了 1 点伤害");
+            }
+          } else if (mob.kind === "boar" && mob.hostile && distanceToPlayer < 6) {
+            mob.dx = ((mob.x - p.x) / Math.max(0.1, distanceToPlayer)) * 0.72;
+            mob.dy = ((mob.y - p.y) / Math.max(0.1, distanceToPlayer)) * 0.72;
+          } else if (seededNoise(Math.floor(now / 1600), mob.id, 99) > 0.91) {
+            mob.dx = (seededNoise(mob.id, Math.floor(now / 900), 3) - 0.5) * 0.5;
+            mob.dy = (seededNoise(Math.floor(now / 900), mob.id, 5) - 0.5) * 0.5;
           }
+          const nextMobX = Math.max(2, Math.min(WORLD_SIZE - 3, mob.x + mob.dx * dt));
+          const nextMobY = Math.max(2, Math.min(WORLD_SIZE - 3, mob.y + mob.dy * dt));
+          const currentMobTile = worldRef.current[Math.round(mob.x)]?.[Math.round(mob.y)];
+          const nextMobTile = worldRef.current[Math.round(nextMobX)]?.[Math.round(nextMobY)];
+          if (nextMobTile && nextMobTile.terrain !== "water" && Math.abs(nextMobTile.height - (currentMobTile?.height || nextMobTile.height)) <= 2) {
+            mob.x = nextMobX; mob.y = nextMobY;
+          } else { mob.dx *= -1; mob.dy *= -1; }
         });
+
+        const slimeCount = mobsRef.current.filter((mob) => mob.kind === "slime").length;
+        if (dangerTime && slimeCount < 6 && now - lastMobSpawnRef.current > 15000) {
+          lastMobSpawnRef.current = now;
+          const angle = seededNoise(Math.floor(now / 1000), slimeCount, 13) * Math.PI * 2;
+          const sx = Math.round(Math.max(3, Math.min(WORLD_SIZE - 4, p.x + Math.cos(angle) * 7)));
+          const sy = Math.round(Math.max(3, Math.min(WORLD_SIZE - 4, p.y + Math.sin(angle) * 7)));
+          const spawnTile = worldRef.current[sx]?.[sy];
+          if (spawnTile && spawnTile.terrain !== "water") {
+            mobsRef.current.push({ id: Date.now(), x: sx, y: sy, dx: 0, dy: 0, kind: "slime", health: 4, maxHealth: 4, hostile: true, attackCooldown: 1, hitFlash: 0 });
+            showToast("黑暗中出现了一只史莱姆");
+          }
+        }
+
+        const collected = dropsRef.current.filter((drop) => Math.hypot(drop.x - p.x, drop.y - p.y) < 0.9);
+        if (collected.length) {
+          const nextInventory = { ...inventoryRef.current };
+          collected.forEach((drop) => { nextInventory[drop.item] += drop.amount; });
+          dropsRef.current = dropsRef.current.filter((drop) => !collected.some((picked) => picked.id === drop.id));
+          syncInventory(nextInventory);
+          playSound("pickup");
+          showToast(`拾取 ${ITEM_NAMES[collected[0].item]} ×${collected.reduce((sum, drop) => sum + drop.amount, 0)}`);
+        }
+
+        if (weatherRef.current.kind === "storm" && now - lastLightningRef.current > 6500 + seededNoise(Math.floor(now / 1000), 4, 22) * 5000) {
+          lastLightningRef.current = now;
+          weatherRef.current.lightning = 1;
+          playSound("thunder");
+        }
+        weatherRef.current.lightning = Math.max(0, weatherRef.current.lightning - dt * 3.8);
       }
 
       const cycle = (elapsedRef.current % 180) / 180;
       const sun = Math.max(0.18, Math.sin(cycle * Math.PI * 2 - Math.PI / 2) * 0.5 + 0.55);
-      const light = 0.42 + sun * 0.58;
-      const skyTop = sun > 0.42 ? "#67a8b9" : "#182343";
-      const skyBottom = sun > 0.42 ? "#d7c990" : "#3b3959";
+      const weatherShade = weatherRef.current.kind === "clear" ? 1 : weatherRef.current.kind === "rain" ? 0.82 : 0.68;
+      const light = (0.42 + sun * 0.58) * weatherShade;
+      const skyTop = weatherRef.current.kind === "storm" ? "#303b46" : weatherRef.current.kind === "rain" ? "#5f7880" : sun > 0.42 ? "#67a8b9" : "#182343";
+      const skyBottom = weatherRef.current.kind === "storm" ? "#606a69" : weatherRef.current.kind === "rain" ? "#87958e" : sun > 0.42 ? "#d7c990" : "#3b3959";
       const gradient = context.createLinearGradient(0, 0, 0, canvas.height);
       gradient.addColorStop(0, skyTop);
       gradient.addColorStop(1, skyBottom);
@@ -458,16 +658,17 @@ export default function Home() {
       const maxX = Math.min(WORLD_SIZE - 1, Math.ceil(p.x + radius));
       const minY = Math.max(0, Math.floor(p.y - radius));
       const maxY = Math.min(WORLD_SIZE - 1, Math.ceil(p.y + radius));
-      const visibleTorches: { x: number; y: number }[] = [];
+      const visibleLights: { x: number; y: number; power: number }[] = [];
       for (let tx = minX; tx <= maxX; tx++) {
         for (let ty = minY; ty <= maxY; ty++) {
-          if (worldRef.current[tx][ty].object === "torch") visibleTorches.push({ x: tx, y: ty });
+          const object = worldRef.current[tx][ty].object;
+          if (object === "torch" || object === "campfire") visibleLights.push({ x: tx, y: ty, power: object === "campfire" ? 1.25 : 1 });
         }
       }
       const lightAt = (x: number, y: number) => {
         let torchLight = 0;
-        for (const torchPosition of visibleTorches) {
-          const glow = Math.max(0, 1 - Math.hypot(x - torchPosition.x, y - torchPosition.y) / 5.5);
+        for (const torchPosition of visibleLights) {
+          const glow = Math.max(0, 1 - Math.hypot(x - torchPosition.x, y - torchPosition.y) / (5.5 * torchPosition.power));
           torchLight = Math.max(torchLight, glow);
         }
         return Math.min(1.25, light + (1 - sun) * torchLight * 0.95);
@@ -524,6 +725,22 @@ export default function Home() {
             context.fillRect(torchPoint.x - 2 * scale, torchPoint.y - 3 * scale, 4 * scale, 15 * scale);
             context.fillStyle = now % 240 < 120 ? "#ffd45b" : "#ff9c39";
             context.fillRect(torchPoint.x - 4 * scale, torchPoint.y - 10 * scale, 8 * scale, 8 * scale);
+          } else if (tile.object === "campfire") {
+            const fire = project(x, y, z + 0.5);
+            const glow = context.createRadialGradient(fire.x, fire.y - 5 * scale, 0, fire.x, fire.y - 5 * scale, 42 * scale);
+            glow.addColorStop(0, "rgba(255,195,75,.62)"); glow.addColorStop(1, "rgba(255,120,36,0)");
+            context.fillStyle = glow; context.fillRect(fire.x - 44 * scale, fire.y - 46 * scale, 88 * scale, 88 * scale);
+            context.fillStyle = "#5f3925";
+            context.fillRect(fire.x - 12 * scale, fire.y + 3 * scale, 24 * scale, 5 * scale);
+            context.fillRect(fire.x - 3 * scale, fire.y - 3 * scale, 6 * scale, 17 * scale);
+            context.fillStyle = now % 220 < 110 ? "#ffd35b" : "#ff7a32";
+            context.fillRect(fire.x - 7 * scale, fire.y - 14 * scale, 14 * scale, 16 * scale);
+            context.fillStyle = "#fff1a1"; context.fillRect(fire.x - 3 * scale, fire.y - 10 * scale, 6 * scale, 8 * scale);
+          } else if (tile.object === "bed") {
+            const bedPoint = project(x, y, z + 0.35);
+            drawDiamond(context, [[bedPoint.x, bedPoint.y - 8 * scale], [bedPoint.x + 22 * scale, bedPoint.y], [bedPoint.x, bedPoint.y + 8 * scale], [bedPoint.x - 22 * scale, bedPoint.y]], shade("#b95d54", tileLight));
+            context.fillStyle = shade("#6c3934", tileLight); context.fillRect(bedPoint.x - 17 * scale, bedPoint.y, 34 * scale, 8 * scale);
+            context.fillStyle = "#e9dfc8"; context.fillRect(bedPoint.x - 11 * scale, bedPoint.y - 5 * scale, 10 * scale, 5 * scale);
           }
           if (targetRef.current?.x === x && targetRef.current?.y === y) {
             context.beginPath();
@@ -536,16 +753,28 @@ export default function Home() {
           }
           hitRef.current.push({ x, y, points: pts });
 
-          const mob = mobsRef.current.find((m) => Math.round(m.x) === x && Math.round(m.y) === y);
-          if (mob) {
+          const mobsOnTile = mobsRef.current.filter((mob) => Math.round(mob.x) === x && Math.round(mob.y) === y);
+          mobsOnTile.forEach((mob) => {
             const mp = project(mob.x, mob.y, z + 0.45);
-            const color = mob.kind === "slime" ? "#74d96d" : "#b96958";
+            const color = mob.hitFlash > 0 ? "#fff1d1" : mob.kind === "slime" ? mob.hostile ? "#8ada63" : "#74c98a" : "#b96958";
             context.fillStyle = shade(color, tileLight);
             context.fillRect(mp.x - 10 * scale, mp.y - 14 * scale, 20 * scale, 16 * scale);
             context.fillStyle = "#17201f";
             context.fillRect(mp.x - 6 * scale, mp.y - 9 * scale, 3 * scale, 3 * scale);
             context.fillRect(mp.x + 3 * scale, mp.y - 9 * scale, 3 * scale, 3 * scale);
-          }
+            if (mob.hostile) {
+              context.fillStyle = "rgba(20,24,23,.82)"; context.fillRect(mp.x - 11 * scale, mp.y - 21 * scale, 22 * scale, 4 * scale);
+              context.fillStyle = "#db6657"; context.fillRect(mp.x - 10 * scale, mp.y - 20 * scale, 20 * scale * (mob.health / mob.maxHealth), 2 * scale);
+            }
+          });
+          const dropsOnTile = dropsRef.current.filter((drop) => Math.round(drop.x) === x && Math.round(drop.y) === y);
+          dropsOnTile.forEach((drop) => {
+            drop.bob = Math.sin(now * 0.005 + drop.id) * 2;
+            const dp = project(drop.x, drop.y, z + 0.48);
+            const dropColor = drop.item === "raw_meat" ? "#c96a58" : drop.item === "slime_gel" ? "#72d58b" : "#e0b556";
+            context.fillStyle = dropColor; context.fillRect(dp.x - 5 * scale, dp.y - 9 * scale + drop.bob, 10 * scale, 10 * scale);
+            context.strokeStyle = "rgba(255,255,255,.55)"; context.strokeRect(dp.x - 5 * scale, dp.y - 9 * scale + drop.bob, 10 * scale, 10 * scale);
+          });
         }
       }
 
@@ -564,6 +793,23 @@ export default function Home() {
       context.fillRect(pp.x - 4 * scale, pp.y - 18 * scale + p.bob, 3 * scale, 3 * scale);
       context.fillStyle = "#e2a62f";
       context.fillRect(pp.x + 8 * scale, pp.y - 5 * scale + p.bob, 4 * scale, 16 * scale);
+
+      if (weatherRef.current.kind !== "clear") {
+        context.save();
+        context.strokeStyle = weatherRef.current.kind === "storm" ? "rgba(196,220,224,.38)" : "rgba(214,235,232,.28)";
+        context.lineWidth = weatherRef.current.kind === "storm" ? 2 : 1;
+        const rainCount = weatherRef.current.kind === "storm" ? 95 : 58;
+        for (let i = 0; i < rainCount; i++) {
+          const rx = (i * 97 + now * 0.23) % (canvas.width + 120) - 60;
+          const ry = (i * 61 + now * 0.48) % canvas.height;
+          context.beginPath(); context.moveTo(rx, ry); context.lineTo(rx - 10 * scale, ry + 24 * scale); context.stroke();
+        }
+        context.restore();
+      }
+      if (weatherRef.current.lightning > 0) {
+        context.fillStyle = `rgba(232,242,255,${weatherRef.current.lightning * 0.58})`;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+      }
 
       const px = Math.round(p.x);
       const py = Math.round(p.y);
@@ -600,7 +846,7 @@ export default function Home() {
       cancelAnimationFrame(animation);
       window.removeEventListener("resize", resize);
     };
-  }, [gameplayBlocked, started, syncStats]);
+  }, [gameplayBlocked, playSound, showToast, started, syncHealth, syncInventory, syncStats, syncWeather]);
 
   useEffect(() => {
     if (!started || gameplayBlocked) return;
@@ -664,7 +910,12 @@ export default function Home() {
         onPointerDown={(event) => {
           if (event.pointerType === "touch") {
             event.preventDefault();
-            performActionAt(event.clientX, event.clientY, touchMode === "place");
+            if (touchMode === "attack") {
+              const hit = updateTargetAt(event.clientX, event.clientY);
+              if (hit) attackNear(hit.x, hit.y);
+            } else {
+              performActionAt(event.clientX, event.clientY, touchMode === "place");
+            }
           } else {
             performActionAt(event.clientX, event.clientY, event.button === 2);
           }
@@ -680,10 +931,12 @@ export default function Home() {
         <div className="world-status" aria-live="polite">
           <span><i className="sun-dot" />{timeLabel}</span>
           <span>⌖ {biome}</span>
+          <span>{weather.kind === "clear" ? "☀ 晴朗" : weather.kind === "rain" ? "☂ 细雨" : "ϟ 暴风雨"}</span>
           <span className="desktop-only">XYZ {positionLabel.x} / {positionLabel.y} / {positionLabel.z}</span>
         </div>
         <div className="top-actions">
           <button onClick={() => { keysRef.current.clear(); setGuide(true); }} aria-label="打开操作指南">?</button>
+          <button onClick={() => setSoundEnabled((value) => !value)} aria-label={soundEnabled ? "关闭音效" : "开启音效"}>{soundEnabled ? "♪" : "×"}</button>
           <button onClick={saveGame} aria-label="保存世界">▣</button>
           <button onClick={() => { keysRef.current.clear(); setPaused((value) => { const next = !value; if (next) persistGame(false); return next; }); }} aria-label="暂停游戏">Ⅱ</button>
         </div>
@@ -692,14 +945,16 @@ export default function Home() {
       <section className="vitals pixel-panel" aria-label="生存状态">
         <div className="vital-row"><span className="vital-label">生命</span><div className="pips hearts">{Array.from({ length: 10 }, (_, i) => <i key={i} className={i < health ? "full" : ""}>♥</i>)}</div></div>
         <div className="vital-row"><span className="vital-label">饱食</span><div className="pips food">{Array.from({ length: 10 }, (_, i) => <i key={i} className={i < hunger ? "full" : ""}>●</i>)}</div></div>
-        <button className="eat-button" onClick={eatApple}>吃苹果 <b>×{inventory.apple}</b></button>
+        <button className="eat-button" onClick={eatFood}>进食 <b>烤肉×{inventory.cooked_meat} · 苹果×{inventory.apple}</b></button>
       </section>
 
       <aside className="quest-panel pixel-panel desktop-only">
-        <div className="panel-title"><span>探索手册</span><small>{Math.min(3, Number(stats.mined >= 5) + Number(inventory.plank >= 4) + Number(stats.placed >= 3))}/3</small></div>
+        <div className="panel-title"><span>生存手册</span><small>{Math.min(4, Number(stats.mined >= 5) + Number(inventory.plank >= 4) + Number(stats.kills >= 1) + Number(stats.cooked >= 1))}/4</small></div>
         <div className={`quest ${stats.mined >= 5 ? "done" : ""}`}><i>{stats.mined >= 5 ? "✓" : "1"}</i><div><b>初次采集</b><small>破坏任意方块 {Math.min(5, stats.mined)}/5</small></div></div>
         <div className={`quest ${inventory.plank >= 4 ? "done" : ""}`}><i>{inventory.plank >= 4 ? "✓" : "2"}</i><div><b>制作木板</b><small>打开工作台完成合成</small></div></div>
-        <div className={`quest ${stats.placed >= 3 ? "done" : ""}`}><i>{stats.placed >= 3 ? "✓" : "3"}</i><div><b>第一座庇护所</b><small>放置方块 {Math.min(3, stats.placed)}/3</small></div></div>
+        <div className={`quest ${stats.kills >= 1 ? "done" : ""}`}><i>{stats.kills >= 1 ? "✓" : "3"}</i><div><b>夜间守卫</b><small>击败生物 {Math.min(1, stats.kills)}/1</small></div></div>
+        <div className={`quest ${stats.cooked >= 1 ? "done" : ""}`}><i>{stats.cooked >= 1 ? "✓" : "4"}</i><div><b>营火晚餐</b><small>烹饪生肉 {Math.min(1, stats.cooked)}/1</small></div></div>
+        <div className="loot-row"><span>生肉 {inventory.raw_meat}</span><span>凝胶 {inventory.slime_gel}</span></div>
         <div className="mini-wrap"><canvas ref={minimapRef} width="126" height="126" aria-label="世界小地图"/><span>地图 · 北 ↑</span></div>
       </aside>
 
@@ -707,7 +962,7 @@ export default function Home() {
       <div className="crosshair" aria-hidden="true"><i/><i/></div>
 
       <section className="hotbar-wrap">
-        <button className="craft-button pixel-panel" onClick={() => { keysRef.current.clear(); setCrafting(true); }}><span>⚒</span><b>工作台</b><small>C</small></button>
+        <button className="craft-button pixel-panel" aria-label="打开工作台" onClick={() => { keysRef.current.clear(); setCrafting(true); }}><span>⚒</span><b>工作台</b><small>C</small></button>
         <div className="hotbar pixel-panel" aria-label="快捷物品栏">
           {HOTBAR_ITEMS.map((item) => (
             <button key={item.id} className={selected === item.id ? "selected" : ""} onClick={() => selectItem(item.id)} aria-label={`选择${item.name}`}>
@@ -715,7 +970,7 @@ export default function Home() {
             </button>
           ))}
         </div>
-        <div className="selected-label"><b>{selectedItem.name}</b><span>{selected === "stone_pickaxe" ? `耐久 ${tool.stonePickaxeDurability}/${TOOL_MAX_DURABILITY}` : "左键采集 · 右键放置"}</span></div>
+        <div className="selected-label"><b>{selectedItem.name}</b><span>{selected === "stone_pickaxe" ? `耐久 ${tool.stonePickaxeDurability}/${PICKAXE_MAX_DURABILITY}` : selected === "stone_sword" ? `耐久 ${tool.stoneSwordDurability}/${SWORD_MAX_DURABILITY} · F 攻击` : selected === "campfire" || selected === "bed" ? "右键放置 · R 使用" : "左键采集 · 右键放置"}</span></div>
       </section>
 
       <div className="touch-controls" aria-label="触屏控制">
@@ -729,9 +984,10 @@ export default function Home() {
           <div className="touch-mode" aria-label="触屏操作模式">
             <button className={touchMode === "mine" ? "active" : ""} onClick={() => setTouchMode("mine")} aria-pressed={touchMode === "mine"}>采集</button>
             <button className={touchMode === "place" ? "active" : ""} onClick={() => setTouchMode("place")} aria-pressed={touchMode === "place"}>放置</button>
+            <button className={touchMode === "attack" ? "active" : ""} onClick={() => setTouchMode("attack")} aria-pressed={touchMode === "attack"}>攻击</button>
           </div>
-          <button className="round-action" onClick={() => { keysRef.current.clear(); setCrafting(true); }} aria-label="打开工作台">⚒</button>
-          <button className="round-action" onClick={eatApple} aria-label="吃苹果">●</button>
+          <button className="round-action" onClick={interactNearby} aria-label="使用附近物件">R</button>
+          <button className="round-action" onClick={eatFood} aria-label="进食">●</button>
         </div>
       </div>
 
@@ -741,8 +997,8 @@ export default function Home() {
             <div className="logo-mark"><span>◆</span><i>◆</i></div>
             <p className="eyebrow">程序生成 · 自由建造 · 本机存档</p>
             <h1>方界纪元</h1>
-            <p>一片由方块构成的未知群岛正在等待你。采集资源、制作工具、修建庇护所，在昼夜交替中探索自己的故事。</p>
-            <div className="start-features"><span>▦ 42×42 世界</span><span>☼ 动态昼夜</span><span>⚒ 生存合成</span></div>
+            <p>一片由方块构成的未知群岛正在等待你。采集资源、制作武器、点燃营火，在昼夜、天气与生物威胁中建立自己的庇护所。</p>
+            <div className="start-features"><span>⚔ 生存战斗</span><span>☂ 动态天气</span><span>♨ 营火与床</span></div>
             <button className="primary-button" onClick={() => { setStarted(true); setGuide(false); showToast("欢迎来到方界纪元"); }}>生成新世界 <kbd>ENTER</kbd></button>
             {hasSave && <button className="secondary-button" onClick={() => { loadGame(); setStarted(true); setGuide(false); }}>继续上次存档</button>}
             <small className="legal">原创浏览器像素沙盒原型 · 世界数据仅保存在此设备</small>
@@ -755,7 +1011,7 @@ export default function Home() {
           <div className="guide-card pixel-panel" onMouseDown={(e) => e.stopPropagation()}>
             <button className="close" onClick={() => setGuide(false)}>×</button>
             <p className="eyebrow">冒险者手册</p><h2>开始探索</h2>
-            <div className="guide-grid"><div><kbd>W A S D</kbd><b>移动</b><small>Shift 可加速奔跑</small></div><div><kbd>左键</kbd><b>采集</b><small>石头与煤矿需要石镐</small></div><div><kbd>右键</kbd><b>放置</b><small>火把会在夜间提供照明</small></div><div><kbd>C / E</kbd><b>合成 / 进食</b><small>数字键 1—0 切换物品</small></div></div>
+            <div className="guide-grid"><div><kbd>W A S D</kbd><b>移动</b><small>Shift 可加速奔跑</small></div><div><kbd>左键 / F</kbd><b>采集 / 攻击</b><small>Q 装备石剑，夜间史莱姆会追击</small></div><div><kbd>右键 / R</kbd><b>放置 / 使用</b><small>营火烹饪，床设置出生点并跳过夜晚</small></div><div><kbd>C / E</kbd><b>合成 / 进食</b><small>烤肉优先于苹果恢复状态</small></div></div>
             <button className="primary-button" onClick={() => setGuide(false)}>我准备好了</button>
           </div>
         </div>
@@ -780,9 +1036,12 @@ export default function Home() {
             <div className="recipes">
               <button onClick={() => craft("plank")}><i className="recipe-icon wood">◎</i><span><b>橡木木板 ×4</b><small>原木 ×1</small></span><em>{inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
               <button onClick={() => craft("torch")}><i className="recipe-icon torch">†</i><span><b>火把 ×4</b><small>煤矿 ×1 · 原木 ×1 · 夜间照明</small></span><em>{inventory.coal >= 1 && inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
-              <button onClick={() => craft("pick")}><i className="recipe-icon stone">⚒</i><span><b>石镐</b><small>圆石 ×3 · 原木 ×2 · 耐久 {TOOL_MAX_DURABILITY}</small></span><em>{inventory.stone_pickaxe > 0 ? `耐久 ${tool.stonePickaxeDurability}` : inventory.stone >= 3 && inventory.wood >= 2 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("pick")}><i className="recipe-icon stone">⚒</i><span><b>石镐</b><small>圆石 ×3 · 原木 ×2 · 耐久 {PICKAXE_MAX_DURABILITY}</small></span><em>{inventory.stone_pickaxe > 0 ? `耐久 ${tool.stonePickaxeDurability}` : inventory.stone >= 3 && inventory.wood >= 2 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("sword")}><i className="recipe-icon sword">†</i><span><b>石剑</b><small>圆石 ×2 · 原木 ×1 · 伤害 2</small></span><em>{inventory.stone_sword > 0 ? `耐久 ${tool.stoneSwordDurability}` : inventory.stone >= 2 && inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("campfire")}><i className="recipe-icon campfire">♨</i><span><b>营火</b><small>原木 ×2 · 煤矿 ×1 · 烹饪生肉</small></span><em>{inventory.wood >= 2 && inventory.coal >= 1 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("bed")}><i className="recipe-icon bed">▰</i><span><b>旅行床</b><small>木板 ×3 · 树叶 ×3 · 安睡至清晨</small></span><em>{inventory.plank >= 3 && inventory.leaves >= 3 ? "可制作" : "材料不足"}</em></button>
             </div>
-            <p className="craft-tip">提示：高地会生成煤矿；树木可提供原木。</p>
+            <p className="craft-tip">提示：F 攻击，R 使用营火或床；暴风雨期间史莱姆也会在白天攻击。</p>
           </div>
         </div>
       )}
