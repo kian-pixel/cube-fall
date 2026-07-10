@@ -8,7 +8,7 @@ export async function generateMetadata(): Promise<Metadata> {
   const protocol = requestHeaders.get("x-forwarded-proto") || (host.includes("localhost") ? "http" : "https");
   const image = `${protocol}://${host}/og.png`;
   const title = "方界纪元 · 浏览器像素沙盒";
-  const description = "探索、采集、合成与建造——一款可直接在浏览器运行的原创像素沙盒游戏。";
+  const description = "采矿、锻造、农耕、战斗与遗迹探索——一款可直接在浏览器运行的原创像素生存沙盒。";
 
   return {
     title,

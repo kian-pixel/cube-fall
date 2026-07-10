@@ -3,9 +3,13 @@ import test from "node:test";
 import {
   DEFAULT_INVENTORY,
   PICKAXE_MAX_DURABILITY,
+  IRON_PICKAXE_MAX_DURABILITY,
+  IRON_SWORD_MAX_DURABILITY,
   SWORD_MAX_DURABILITY,
   WORLD_SIZE,
   applyDeathPenalty,
+  addExperience,
+  addWorldFeatures,
   attackMob,
   craftItem,
   createDefaultMobs,
@@ -13,14 +17,18 @@ import {
   decodeSave,
   generateWorld,
   getMobDrop,
+  harvestCrop,
   isNight,
   mineTile,
   nextWeather,
+  openRuinChest,
   placeItem,
+  plantCrop,
+  smeltIron,
 } from "../app/game-rules.ts";
 
 const inventory = () => ({ ...DEFAULT_INVENTORY });
-const tools = () => ({ stonePickaxeDurability: 0, stoneSwordDurability: 0 });
+const tools = () => ({ stonePickaxeDurability: 0, stoneSwordDurability: 0, ironPickaxeDurability: 0, ironSwordDurability: 0 });
 
 test("generates a complete deterministic world", () => {
   const first = generateWorld(7319);
@@ -29,17 +37,17 @@ test("generates a complete deterministic world", () => {
   assert.deepEqual(first, generateWorld(7319));
 });
 
-test("migrates V3 saves to V4 without losing the built world", () => {
+test("migrates V4 saves to V5 without losing the built world", () => {
   const world = generateWorld();
   world[10][11] = { ...world[10][11], height: 6, object: "torch" };
   const oldSave = {
-    version: 3,
+    version: 4,
     world,
     player: { x: 10, y: 11, bob: 2 },
     spawn: { x: 20, y: 20 },
     inventory: { ...DEFAULT_INVENTORY, wood: 17, stone_pickaxe: 1 },
-    tool: { stonePickaxeDurability: 33 },
-    stats: { mined: 8, placed: 3, distance: 24.5 },
+    tool: { stonePickaxeDurability: 33, stoneSwordDurability: 0 },
+    stats: { mined: 8, placed: 3, distance: 24.5, kills: 1, cooked: 1 },
     health: 7,
     hunger: 4,
     elapsed: 88,
@@ -47,7 +55,7 @@ test("migrates V3 saves to V4 without losing the built world", () => {
   const decoded = decodeSave(oldSave);
   assert.ok(decoded);
   assert.equal(decoded.migrated, true);
-  assert.equal(decoded.save.version, 4);
+  assert.equal(decoded.save.version, 5);
   assert.equal(decoded.save.world[10][11].object, "torch");
   assert.equal(decoded.save.inventory.wood, 17);
   assert.equal(decoded.save.inventory.stone_pickaxe, 1);
@@ -55,6 +63,8 @@ test("migrates V3 saves to V4 without losing the built world", () => {
   assert.equal(decoded.save.inventory.stone_sword, 0);
   assert.equal(decoded.save.mobs.length, 4);
   assert.equal(decoded.save.weather.kind, "clear");
+  assert.equal(decoded.save.progression.level, 1);
+  assert.ok(decoded.save.world.flat().some((tile) => tile.ruinChest));
 });
 
 test("rejects malformed worlds instead of loading partial data", () => {
@@ -79,6 +89,21 @@ test("crafts tools, campfires and beds with real inventory costs", () => {
   const bed = craftItem("bed", stocked, tools());
   assert.equal(bed.ok, true);
   assert.equal(bed.inventory.bed, 1);
+});
+
+test("smelts iron and crafts durable iron equipment", () => {
+  const ore = { ...inventory(), iron_ore: 2, coal: 2 };
+  const smelted = smeltIron(ore);
+  assert.equal(smelted.ok, true);
+  assert.equal(smelted.inventory.iron_ingot, 1);
+
+  const stocked = { ...inventory(), iron_ingot: 5 };
+  const pick = craftItem("iron_pick", stocked, tools());
+  assert.equal(pick.ok, true);
+  assert.equal(pick.tool.ironPickaxeDurability, IRON_PICKAXE_MAX_DURABILITY);
+  const sword = craftItem("iron_sword", stocked, tools());
+  assert.equal(sword.ok, true);
+  assert.equal(sword.tool.ironSwordDurability, IRON_SWORD_MAX_DURABILITY);
 });
 
 test("requires a pickaxe for stone and consumes durability", () => {
@@ -122,6 +147,38 @@ test("stone swords deal extra damage, lose durability and kill mobs", () => {
   assert.equal(killed.inventory.stone_sword, 0);
   assert.equal(getMobDrop("slime", 0.9).item, "slime_gel");
   assert.equal(getMobDrop("boar", 0.2).item, "raw_meat");
+});
+
+test("iron swords deal three damage and iron picks mine iron ore", () => {
+  const mob = createDefaultMobs()[0];
+  const equipped = { ...inventory(), iron_sword: 1, iron_pickaxe: 1 };
+  const attack = attackMob(mob, "iron_sword", equipped, { ...tools(), ironSwordDurability: 2, ironPickaxeDurability: 2 });
+  assert.equal(attack.damage, 3);
+  const mined = mineTile({ height: 5, terrain: "stone", ore: true, oreType: "iron" }, "iron_pickaxe", equipped, { ...tools(), ironPickaxeDurability: 2 });
+  assert.equal(mined.ok, true);
+  assert.equal(mined.mined, "iron_ore");
+  assert.equal(mined.tool.ironPickaxeDurability, 1);
+});
+
+test("plants, grows and harvests wheat for a renewable food loop", () => {
+  const soil = { height: 3, terrain: "grass" };
+  const planted = plantCrop(soil, { ...inventory(), wheat_seeds: 1 }, 10);
+  assert.equal(planted.ok, true);
+  assert.equal(harvestCrop(planted.tile, planted.inventory, 60).ok, false);
+  const harvested = harvestCrop(planted.tile, planted.inventory, 82);
+  assert.equal(harvested.ok, true);
+  assert.equal(harvested.inventory.wheat, 2);
+  assert.equal(harvested.inventory.wheat_seeds, 2);
+});
+
+test("adds discoverable one-time ruin chests and experience levels", () => {
+  const world = addWorldFeatures(generateWorld());
+  const chest = world.flat().find((tile) => tile.ruinChest);
+  assert.ok(chest);
+  const opened = openRuinChest(chest, inventory(), 0.8);
+  assert.equal(opened.ok, true);
+  assert.equal(openRuinChest(opened.tile, opened.inventory, 0.8).ok, false);
+  assert.equal(addExperience({ xp: 0, level: 1 }, 72).level, 3);
 });
 
 test("weather changes deterministically and storms count as dangerous time", () => {

@@ -4,32 +4,43 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_INVENTORY,
   DEFAULT_SPAWN,
+  IRON_PICKAXE_MAX_DURABILITY,
+  IRON_SWORD_MAX_DURABILITY,
   PICKAXE_MAX_DURABILITY,
   SAVE_KEY_V2,
   SAVE_KEY_V3,
   SAVE_KEY_V4,
+  SAVE_KEY_V5,
   SWORD_MAX_DURABILITY,
   WORLD_SIZE,
   applyDeathPenalty,
+  addExperience,
+  addWorldFeatures,
   attackMob,
   craftItem,
+  cropStage,
   createDefaultMobs,
   decodeSave,
   findSafeSpawn,
   generateWorld,
   getMobDrop,
+  harvestCrop,
   isNight,
   mineTile,
   nextWeather,
+  openRuinChest,
   placeItem,
+  plantCrop,
   seededNoise,
+  smeltIron,
   type BlockId,
   type CraftKind,
   type GameStats,
   type Inventory,
   type ItemId,
   type MobState,
-  type SaveGameV4,
+  type ProgressionState,
+  type SaveGameV5,
   type Terrain,
   type Tile,
   type ToolState,
@@ -62,12 +73,19 @@ const HOTBAR_ITEMS: { id: ItemId; name: string; color: string; side: string; gly
   { id: "stone_sword", name: "石剑", color: "#a7adab", side: "#555e5b", glyph: "†", key: "Q" },
   { id: "campfire", name: "营火", color: "#d96931", side: "#734026", glyph: "♨", key: "" },
   { id: "bed", name: "旅行床", color: "#b65e55", side: "#693b38", glyph: "▰", key: "" },
+  { id: "furnace", name: "熔炉", color: "#666d6b", side: "#3d4442", glyph: "▣", key: "" },
+  { id: "chest", name: "储物箱", color: "#a96f35", side: "#654222", glyph: "▤", key: "" },
+  { id: "wheat_seeds", name: "小麦种子", color: "#87a642", side: "#526c2e", glyph: "♠", key: "" },
+  { id: "iron_pickaxe", name: "铁镐", color: "#cad2cf", side: "#68726f", glyph: "⚒", key: "" },
+  { id: "iron_sword", name: "铁剑", color: "#e1e5e2", side: "#737b78", glyph: "†", key: "" },
   { id: "cooked_meat", name: "烤肉", color: "#a9573b", side: "#643326", glyph: "●", key: "E" },
+  { id: "bread", name: "面包", color: "#d5a84b", side: "#8a6630", glyph: "◒", key: "E" },
 ];
 
 const ITEM_NAMES: Partial<Record<ItemId, string>> = Object.fromEntries([
   ...HOTBAR_ITEMS.map((item) => [item.id, item.name]),
   ["raw_meat", "生肉"], ["slime_gel", "史莱姆凝胶"], ["apple", "苹果"],
+  ["iron_ore", "铁矿石"], ["iron_ingot", "铁锭"], ["wheat", "小麦"],
 ]);
 
 const COLORS: Record<Terrain, { top: string; left: string; right: string }> = {
@@ -82,6 +100,7 @@ const COLORS: Record<Terrain, { top: string; left: string; right: string }> = {
   water: { top: "#4ca5c9", left: "#307da3", right: "#286c91" },
   snow: { top: "#e7f1ee", left: "#b8cbca", right: "#97b1b4" },
 };
+const IRON_ORE_COLORS = { top: "#9b958d", left: "#6f6963", right: "#5b5651" };
 
 function pointInPoly(px: number, py: number, poly: [number, number][]) {
   let inside = false;
@@ -104,7 +123,7 @@ function shade(hex: string, factor: number) {
 export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const minimapRef = useRef<HTMLCanvasElement>(null);
-  const worldRef = useRef<Tile[][]>(generateWorld());
+  const worldRef = useRef<Tile[][]>(addWorldFeatures(generateWorld()));
   const playerRef = useRef({ x: 20, y: 20, bob: 0 });
   const spawnRef = useRef({ ...DEFAULT_SPAWN });
   const keysRef = useRef(new Set<string>());
@@ -112,10 +131,11 @@ export default function Home() {
   const targetRef = useRef<{ x: number; y: number; inRange: boolean } | null>(null);
   const selectedRef = useRef<ItemId>("grass");
   const inventoryRef = useRef<Inventory>({ ...DEFAULT_INVENTORY });
-  const toolRef = useRef<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0 });
+  const toolRef = useRef<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0, ironPickaxeDurability: 0, ironSwordDurability: 0 });
   const healthRef = useRef(10);
   const hungerRef = useRef(9);
-  const statsRef = useRef<GameStats>({ mined: 0, placed: 0, distance: 0, kills: 0, cooked: 0 });
+  const statsRef = useRef<GameStats>({ mined: 0, placed: 0, distance: 0, kills: 0, cooked: 0, smelted: 0, harvested: 0, chests: 0 });
+  const progressionRef = useRef<ProgressionState>({ xp: 0, level: 1 });
   const mobsRef = useRef<MobState[]>(createDefaultMobs());
   const dropsRef = useRef<WorldDrop[]>([]);
   const weatherRef = useRef<WeatherState>({ kind: "clear", nextChangeAt: 72, lightning: 0 });
@@ -138,7 +158,7 @@ export default function Home() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [selected, setSelected] = useState<ItemId>("grass");
   const [inventory, setInventory] = useState<Inventory>({ ...DEFAULT_INVENTORY });
-  const [tool, setTool] = useState<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0 });
+  const [tool, setTool] = useState<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0, ironPickaxeDurability: 0, ironSwordDurability: 0 });
   const [health, setHealth] = useState(10);
   const [hunger, setHunger] = useState(9);
   const [timeLabel, setTimeLabel] = useState("清晨 06:42");
@@ -146,7 +166,8 @@ export default function Home() {
   const [weather, setWeather] = useState<WeatherState>({ kind: "clear", nextChangeAt: 72, lightning: 0 });
   const [positionLabel, setPositionLabel] = useState({ x: 20, y: 20, z: 4 });
   const [toast, setToast] = useState("世界种子 #7319 · 已生成");
-  const [stats, setStats] = useState<GameStats>({ mined: 0, placed: 0, distance: 0, kills: 0, cooked: 0 });
+  const [stats, setStats] = useState<GameStats>({ mined: 0, placed: 0, distance: 0, kills: 0, cooked: 0, smelted: 0, harvested: 0, chests: 0 });
+  const [progression, setProgression] = useState<ProgressionState>({ xp: 0, level: 1 });
   const gameplayBlocked = paused || crafting || guide || dead;
 
   const selectedItem = useMemo(() => HOTBAR_ITEMS.find((item) => item.id === selected)!, [selected]);
@@ -181,6 +202,14 @@ export default function Home() {
     const next = updater(statsRef.current);
     statsRef.current = next;
     setStats(next);
+  }, []);
+
+  const gainXp = useCallback((amount: number) => {
+    const previous = progressionRef.current;
+    const next = addExperience(previous, amount);
+    progressionRef.current = next;
+    setProgression(next);
+    return next.level > previous.level;
   }, []);
 
   const showToast = useCallback((message: string) => {
@@ -219,8 +248,8 @@ export default function Home() {
 
   const persistGame = useCallback((notify = false) => {
     try {
-      const payload: SaveGameV4 = {
-        version: 4,
+      const payload: SaveGameV5 = {
+        version: 5,
         world: worldRef.current,
         player: playerRef.current,
         spawn: spawnRef.current,
@@ -233,8 +262,9 @@ export default function Home() {
         mobs: mobsRef.current,
         drops: dropsRef.current,
         weather: weatherRef.current,
+        progression: progressionRef.current,
       };
-      localStorage.setItem(SAVE_KEY_V4, JSON.stringify(payload));
+      localStorage.setItem(SAVE_KEY_V5, JSON.stringify(payload));
       if (notify) showToast("世界已保存到本机");
       return true;
     } catch {
@@ -245,7 +275,7 @@ export default function Home() {
 
   const saveGame = useCallback(() => persistGame(true), [persistGame]);
 
-  const applySave = useCallback((save: SaveGameV4) => {
+  const applySave = useCallback((save: SaveGameV5) => {
     worldRef.current = save.world;
     playerRef.current = { ...save.player, bob: 0 };
     spawnRef.current = { ...save.spawn };
@@ -258,6 +288,8 @@ export default function Home() {
     mobsRef.current = save.mobs;
     dropsRef.current = save.drops;
     syncWeather(save.weather);
+    progressionRef.current = save.progression;
+    setProgression(save.progression);
     setDead(save.health <= 0);
   }, [syncHealth, syncHunger, syncInventory, syncStats, syncTool, syncWeather]);
 
@@ -265,6 +297,7 @@ export default function Home() {
     let corruptFound = false;
     try {
       const candidates = [
+        { key: SAVE_KEY_V5, version: 5 },
         { key: SAVE_KEY_V4, version: 4 },
         { key: SAVE_KEY_V3, migrated: false },
         { key: SAVE_KEY_V2, migrated: true },
@@ -279,9 +312,9 @@ export default function Home() {
             continue;
           }
           applySave(decoded.save);
-          if (decoded.migrated || candidate.key !== SAVE_KEY_V4) {
-            localStorage.setItem(SAVE_KEY_V4, JSON.stringify(decoded.save));
-            showToast(corruptFound ? "新存档损坏，已从旧版备份恢复" : "旧存档已安全升级到 V4");
+          if (decoded.migrated || candidate.key !== SAVE_KEY_V5) {
+            localStorage.setItem(SAVE_KEY_V5, JSON.stringify(decoded.save));
+            showToast(corruptFound ? "新存档损坏，已从旧版备份恢复" : "旧存档已安全升级到 V5");
           } else {
             showToast("已继续上次的世界");
           }
@@ -313,6 +346,12 @@ export default function Home() {
       playSound("pickup");
       return showToast("吃下烤肉 · 生命与饱食度恢复");
     }
+    if (inv.bread > 0) {
+      syncInventory({ ...inv, bread: inv.bread - 1 });
+      syncHunger(hungerRef.current + 4);
+      playSound("pickup");
+      return showToast("吃下面包 · 饱食度恢复");
+    }
     if (inv.apple <= 0) return showToast("背包里没有可食用的食物");
     syncInventory({ ...inv, apple: inv.apple - 1 });
     syncHunger(hungerRef.current + 3);
@@ -322,6 +361,9 @@ export default function Home() {
   }, [playSound, showToast, syncHealth, syncHunger, syncInventory]);
 
   const craft = useCallback((kind: CraftKind) => {
+    if ((kind === "iron_pick" || kind === "iron_sword") && progressionRef.current.level < 2) {
+      return showToast("铁器锻造将在等级 2 解锁");
+    }
     const result = craftItem(kind, inventoryRef.current, toolRef.current);
     if (result.ok) {
       syncInventory(result.inventory);
@@ -331,6 +373,11 @@ export default function Home() {
       if (kind === "sword") selectItem("stone_sword");
       if (kind === "campfire") selectItem("campfire");
       if (kind === "bed") selectItem("bed");
+      if (kind === "furnace") selectItem("furnace");
+      if (kind === "chest") selectItem("chest");
+      if (kind === "iron_pick") selectItem("iron_pickaxe");
+      if (kind === "iron_sword") selectItem("iron_sword");
+      if (kind === "bread") selectItem("bread");
       playSound("pickup");
     }
     showToast(result.message);
@@ -369,13 +416,14 @@ export default function Home() {
       mobsRef.current = mobsRef.current.filter((mob) => mob.id !== target.id);
       dropsRef.current.push({ id: Date.now() + target.id, x: target.x, y: target.y, item: drop.item, amount: drop.amount, bob: 0 });
       syncStats((current) => ({ ...current, kills: current.kills + 1 }));
-      showToast(`${target.kind === "slime" ? "史莱姆" : "野猪"}被击败 · 掉落${ITEM_NAMES[drop.item]} ×${drop.amount}`);
+      const leveled = gainXp(target.kind === "slime" ? 8 : 10);
+      showToast(`${target.kind === "slime" ? "史莱姆" : "野猪"}被击败 · 掉落${ITEM_NAMES[drop.item]} ×${drop.amount}${leveled ? " · 等级提升" : ""}`);
     } else {
       mobsRef.current = mobsRef.current.map((mob) => mob.id === target.id ? result.mob : mob);
-      showToast(`造成 ${result.damage} 点伤害${result.toolBroke ? " · 石剑损坏" : ""}`);
+      showToast(`造成 ${result.damage} 点伤害${result.toolBroke ? " · 武器损坏" : ""}`);
     }
     return true;
-  }, [playSound, showToast, syncInventory, syncStats, syncTool]);
+  }, [gainXp, playSound, showToast, syncInventory, syncStats, syncTool]);
 
   const attackNear = useCallback((worldX?: number, worldY?: number) => {
     const originX = worldX ?? playerRef.current.x;
@@ -397,10 +445,49 @@ export default function Home() {
       for (let y = Math.max(0, Math.floor(playerRef.current.y - 2)); y <= Math.min(WORLD_SIZE - 1, Math.ceil(playerRef.current.y + 2)); y++) {
         const tile = worldRef.current[x][y];
         const distance = Math.hypot(x - playerRef.current.x, y - playerRef.current.y);
-        if ((tile.object === "campfire" || tile.object === "bed") && distance <= 1.8 && (!nearest || distance < nearest.distance)) nearest = { x, y, tile, distance };
+        if (tile.object && tile.object !== "torch" && distance <= 1.8 && (!nearest || distance < nearest.distance)) nearest = { x, y, tile, distance };
       }
     }
-    if (!nearest) return showToast("附近没有可以使用的营火或床");
+    if (!nearest && selectedRef.current === "wheat_seeds") {
+      const x = Math.round(playerRef.current.x);
+      const y = Math.round(playerRef.current.y);
+      const result = plantCrop(worldRef.current[x][y], inventoryRef.current, elapsedRef.current);
+      if (!result.ok) return showToast(result.message);
+      worldRef.current[x][y] = result.tile;
+      syncInventory(result.inventory);
+      playSound("place");
+      return showToast(result.message);
+    }
+    if (!nearest) return showToast("附近没有可以使用的物件");
+    if (nearest.tile.object === "crop") {
+      const result = harvestCrop(nearest.tile, inventoryRef.current, elapsedRef.current);
+      if (!result.ok) return showToast(result.message);
+      worldRef.current[nearest.x][nearest.y] = result.tile;
+      syncInventory(result.inventory);
+      syncStats((current) => ({ ...current, harvested: current.harvested + 1 }));
+      const leveled = gainXp(12);
+      playSound("pickup");
+      return showToast(`${result.message}${leveled ? " · 等级提升" : ""}`);
+    }
+    if (nearest.tile.object === "furnace") {
+      const result = smeltIron(inventoryRef.current);
+      if (!result.ok) return showToast(result.message);
+      syncInventory(result.inventory);
+      syncStats((current) => ({ ...current, smelted: current.smelted + 1 }));
+      const leveled = gainXp(10);
+      playSound("cook");
+      return showToast(`${result.message}${leveled ? " · 等级提升" : ""}`);
+    }
+    if (nearest.tile.object === "chest") {
+      const result = openRuinChest(nearest.tile, inventoryRef.current, seededNoise(nearest.x, nearest.y, 215));
+      if (!result.ok) return showToast(result.message);
+      worldRef.current[nearest.x][nearest.y] = result.tile;
+      syncInventory(result.inventory);
+      syncStats((current) => ({ ...current, chests: current.chests + 1 }));
+      const leveled = gainXp(24);
+      playSound("pickup");
+      return showToast(`${result.message}${leveled ? " · 等级提升" : ""}`);
+    }
     if (nearest.tile.object === "campfire") {
       if (inventoryRef.current.raw_meat <= 0) return showToast("需要生肉才能在营火上烹饪");
       syncInventory({ ...inventoryRef.current, raw_meat: inventoryRef.current.raw_meat - 1, cooked_meat: inventoryRef.current.cooked_meat + 1 });
@@ -418,7 +505,7 @@ export default function Home() {
     } else {
       showToast("出生点已设置在旅行床旁");
     }
-  }, [playSound, showToast, syncHunger, syncInventory, syncStats, syncWeather]);
+  }, [gainXp, playSound, showToast, syncHunger, syncInventory, syncStats, syncWeather]);
 
   const performActionAt = useCallback((clientX: number, clientY: number, place: boolean) => {
     if (gameplayBlocked || !started) return;
@@ -447,14 +534,15 @@ export default function Home() {
       syncInventory(result.inventory);
       syncTool(result.tool);
       syncStats((current) => ({ ...current, mined: current.mined + 1 }));
+      const leveled = result.mined === "iron_ore" ? gainXp(9) : result.mined === "coal" ? gainXp(4) : false;
       const name = result.mined ? ITEM_NAMES[result.mined] : "资源";
       playSound("mine");
-      showToast(result.message.replace(String(result.mined), name || "资源"));
+      showToast(`${result.message.replace(String(result.mined), name || "资源")}${leveled ? " · 等级提升" : ""}`);
     }
-  }, [gameplayBlocked, playSound, resolveAttack, showToast, started, syncInventory, syncStats, syncTool, updateTargetAt]);
+  }, [gainXp, gameplayBlocked, playSound, resolveAttack, showToast, started, syncInventory, syncStats, syncTool, updateTargetAt]);
 
   useEffect(() => {
-    const saved = localStorage.getItem(SAVE_KEY_V4) || localStorage.getItem(SAVE_KEY_V3) || localStorage.getItem(SAVE_KEY_V2);
+    const saved = localStorage.getItem(SAVE_KEY_V5) || localStorage.getItem(SAVE_KEY_V4) || localStorage.getItem(SAVE_KEY_V3) || localStorage.getItem(SAVE_KEY_V2);
     if (!saved) return;
     const timer = window.setTimeout(() => {
       setHasSave(true);
@@ -480,8 +568,9 @@ export default function Home() {
       if (!started || gameplayBlocked) return;
       keysRef.current.add(event.key.toLowerCase());
       if (event.key >= "1" && event.key <= "9") selectItem(HOTBAR_ITEMS[Number(event.key) - 1].id);
-      if (event.key === "0") selectItem("stone_pickaxe");
-      if (event.key.toLowerCase() === "q") selectItem("stone_sword");
+      if (event.key === "0") selectItem(inventoryRef.current.iron_pickaxe > 0 ? "iron_pickaxe" : "stone_pickaxe");
+      if (event.key.toLowerCase() === "q") selectItem(inventoryRef.current.iron_sword > 0 ? "iron_sword" : "stone_sword");
+      if (event.key.toLowerCase() === "g") selectItem("wheat_seeds");
       if (event.key.toLowerCase() === "c") { keysRef.current.clear(); setCrafting(true); }
       if (event.key.toLowerCase() === "e") eatFood();
       if (event.key.toLowerCase() === "f") attackNear();
@@ -683,7 +772,7 @@ export default function Home() {
           const top = project(x, y, z);
           if (top.x < -tw || top.x > canvas.width + tw || top.y < -120 || top.y > canvas.height + 120) continue;
           const tileLight = lightAt(x, y);
-          const colors = COLORS[tile.ore ? "coal" : tile.terrain];
+          const colors = tile.oreType === "iron" ? IRON_ORE_COLORS : COLORS[tile.ore ? "coal" : tile.terrain];
           const pts: [number, number][] = [
             [top.x, top.y - th / 2], [top.x + tw / 2, top.y],
             [top.x, top.y + th / 2], [top.x - tw / 2, top.y],
@@ -741,6 +830,22 @@ export default function Home() {
             drawDiamond(context, [[bedPoint.x, bedPoint.y - 8 * scale], [bedPoint.x + 22 * scale, bedPoint.y], [bedPoint.x, bedPoint.y + 8 * scale], [bedPoint.x - 22 * scale, bedPoint.y]], shade("#b95d54", tileLight));
             context.fillStyle = shade("#6c3934", tileLight); context.fillRect(bedPoint.x - 17 * scale, bedPoint.y, 34 * scale, 8 * scale);
             context.fillStyle = "#e9dfc8"; context.fillRect(bedPoint.x - 11 * scale, bedPoint.y - 5 * scale, 10 * scale, 5 * scale);
+          } else if (tile.object === "furnace") {
+            const fp = project(x, y, z + 0.55);
+            context.fillStyle = shade("#68706d", tileLight); context.fillRect(fp.x - 13 * scale, fp.y - 14 * scale, 26 * scale, 22 * scale);
+            context.fillStyle = shade("#343a38", tileLight); context.fillRect(fp.x - 8 * scale, fp.y - 6 * scale, 16 * scale, 10 * scale);
+            context.fillStyle = "#e57b35"; context.fillRect(fp.x - 4 * scale, fp.y - 3 * scale, 8 * scale, 5 * scale);
+          } else if (tile.object === "chest") {
+            const cp = project(x, y, z + 0.45);
+            context.fillStyle = shade(tile.ruinChest ? "#7d6846" : "#a66b32", tileLight); context.fillRect(cp.x - 14 * scale, cp.y - 10 * scale, 28 * scale, 18 * scale);
+            context.fillStyle = shade("#523b27", tileLight); context.fillRect(cp.x - 14 * scale, cp.y - 3 * scale, 28 * scale, 4 * scale);
+            context.fillStyle = tile.chestLooted ? "#6c7771" : "#e4be56"; context.fillRect(cp.x - 2 * scale, cp.y - 1 * scale, 4 * scale, 7 * scale);
+          } else if (tile.object === "crop") {
+            const stage = cropStage(tile, elapsedRef.current);
+            const crop = project(x, y, z + 0.2);
+            context.fillStyle = stage >= 3 ? "#d8b24f" : stage === 2 ? "#9fb54a" : "#60943e";
+            const height = (5 + stage * 4) * scale;
+            for (const offset of [-8, 0, 8]) context.fillRect(crop.x + offset * scale - scale, crop.y - height, 3 * scale, height + 4 * scale);
           }
           if (targetRef.current?.x === x && targetRef.current?.y === y) {
             context.beginPath();
@@ -771,7 +876,7 @@ export default function Home() {
           dropsOnTile.forEach((drop) => {
             drop.bob = Math.sin(now * 0.005 + drop.id) * 2;
             const dp = project(drop.x, drop.y, z + 0.48);
-            const dropColor = drop.item === "raw_meat" ? "#c96a58" : drop.item === "slime_gel" ? "#72d58b" : "#e0b556";
+            const dropColor = drop.item === "raw_meat" ? "#c96a58" : drop.item === "slime_gel" ? "#72d58b" : drop.item === "iron_ore" ? "#b7aaa0" : "#e0b556";
             context.fillStyle = dropColor; context.fillRect(dp.x - 5 * scale, dp.y - 9 * scale + drop.bob, 10 * scale, 10 * scale);
             context.strokeStyle = "rgba(255,255,255,.55)"; context.strokeRect(dp.x - 5 * scale, dp.y - 9 * scale + drop.bob, 10 * scale, 10 * scale);
           });
@@ -833,6 +938,10 @@ export default function Home() {
           worldRef.current.forEach((column, x) => column.forEach((t, y) => {
             mc.fillStyle = COLORS[t.terrain].top;
             mc.fillRect(x * cell, y * cell, Math.ceil(cell), Math.ceil(cell));
+            if (t.ruinChest && !t.chestLooted) {
+              mc.fillStyle = "#f0c44f";
+              mc.fillRect(x * cell, y * cell, Math.max(2, cell), Math.max(2, cell));
+            }
           }));
           mc.fillStyle = "#fff4a8";
           mc.fillRect(p.x * cell - 2, p.y * cell - 2, 5, 5);
@@ -945,16 +1054,18 @@ export default function Home() {
       <section className="vitals pixel-panel" aria-label="生存状态">
         <div className="vital-row"><span className="vital-label">生命</span><div className="pips hearts">{Array.from({ length: 10 }, (_, i) => <i key={i} className={i < health ? "full" : ""}>♥</i>)}</div></div>
         <div className="vital-row"><span className="vital-label">饱食</span><div className="pips food">{Array.from({ length: 10 }, (_, i) => <i key={i} className={i < hunger ? "full" : ""}>●</i>)}</div></div>
-        <button className="eat-button" onClick={eatFood}>进食 <b>烤肉×{inventory.cooked_meat} · 苹果×{inventory.apple}</b></button>
+        <div className="level-strip"><span>等级 {progression.level}</span><b>{progression.xp} XP</b></div>
+        <button className="eat-button" onClick={eatFood}>进食 <b>烤肉×{inventory.cooked_meat} · 面包×{inventory.bread} · 苹果×{inventory.apple}</b></button>
       </section>
 
       <aside className="quest-panel pixel-panel desktop-only">
-        <div className="panel-title"><span>生存手册</span><small>{Math.min(4, Number(stats.mined >= 5) + Number(inventory.plank >= 4) + Number(stats.kills >= 1) + Number(stats.cooked >= 1))}/4</small></div>
-        <div className={`quest ${stats.mined >= 5 ? "done" : ""}`}><i>{stats.mined >= 5 ? "✓" : "1"}</i><div><b>初次采集</b><small>破坏任意方块 {Math.min(5, stats.mined)}/5</small></div></div>
-        <div className={`quest ${inventory.plank >= 4 ? "done" : ""}`}><i>{inventory.plank >= 4 ? "✓" : "2"}</i><div><b>制作木板</b><small>打开工作台完成合成</small></div></div>
-        <div className={`quest ${stats.kills >= 1 ? "done" : ""}`}><i>{stats.kills >= 1 ? "✓" : "3"}</i><div><b>夜间守卫</b><small>击败生物 {Math.min(1, stats.kills)}/1</small></div></div>
-        <div className={`quest ${stats.cooked >= 1 ? "done" : ""}`}><i>{stats.cooked >= 1 ? "✓" : "4"}</i><div><b>营火晚餐</b><small>烹饪生肉 {Math.min(1, stats.cooked)}/1</small></div></div>
-        <div className="loot-row"><span>生肉 {inventory.raw_meat}</span><span>凝胶 {inventory.slime_gel}</span></div>
+        <div className="panel-title"><span>远行日志</span><small>{Math.min(5, Number(stats.mined >= 5) + Number(stats.kills >= 1) + Number(stats.smelted >= 1) + Number(stats.harvested >= 1) + Number(stats.chests >= 1))}/5</small></div>
+        <div className={`quest ${stats.mined >= 5 ? "done" : ""}`}><i>{stats.mined >= 5 ? "✓" : "1"}</i><div><b>立足方界</b><small>采集资源 {Math.min(5, stats.mined)}/5</small></div></div>
+        <div className={`quest ${stats.kills >= 1 ? "done" : ""}`}><i>{stats.kills >= 1 ? "✓" : "2"}</i><div><b>守夜人</b><small>击败生物 {Math.min(1, stats.kills)}/1</small></div></div>
+        <div className={`quest ${stats.smelted >= 1 ? "done" : ""}`}><i>{stats.smelted >= 1 ? "✓" : "3"}</i><div><b>铁器时代</b><small>熔炼铁锭 {Math.min(1, stats.smelted)}/1</small></div></div>
+        <div className={`quest ${stats.harvested >= 1 ? "done" : ""}`}><i>{stats.harvested >= 1 ? "✓" : "4"}</i><div><b>第一穗麦</b><small>收获成熟小麦 {Math.min(1, stats.harvested)}/1</small></div></div>
+        <div className={`quest ${stats.chests >= 1 ? "done" : ""}`}><i>{stats.chests >= 1 ? "✓" : "5"}</i><div><b>遗迹寻踪</b><small>开启遗迹宝箱 {Math.min(1, stats.chests)}/1</small></div></div>
+        <div className="loot-row"><span>铁锭 {inventory.iron_ingot}</span><span>小麦 {inventory.wheat}</span><span>凝胶 {inventory.slime_gel}</span></div>
         <div className="mini-wrap"><canvas ref={minimapRef} width="126" height="126" aria-label="世界小地图"/><span>地图 · 北 ↑</span></div>
       </aside>
 
@@ -970,7 +1081,7 @@ export default function Home() {
             </button>
           ))}
         </div>
-        <div className="selected-label"><b>{selectedItem.name}</b><span>{selected === "stone_pickaxe" ? `耐久 ${tool.stonePickaxeDurability}/${PICKAXE_MAX_DURABILITY}` : selected === "stone_sword" ? `耐久 ${tool.stoneSwordDurability}/${SWORD_MAX_DURABILITY} · F 攻击` : selected === "campfire" || selected === "bed" ? "右键放置 · R 使用" : "左键采集 · 右键放置"}</span></div>
+        <div className="selected-label"><b>{selectedItem.name}</b><span>{selected === "stone_pickaxe" ? `耐久 ${tool.stonePickaxeDurability}/${PICKAXE_MAX_DURABILITY}` : selected === "iron_pickaxe" ? `耐久 ${tool.ironPickaxeDurability}/${IRON_PICKAXE_MAX_DURABILITY}` : selected === "stone_sword" ? `耐久 ${tool.stoneSwordDurability}/${SWORD_MAX_DURABILITY} · F 攻击` : selected === "iron_sword" ? `耐久 ${tool.ironSwordDurability}/${IRON_SWORD_MAX_DURABILITY} · F 攻击` : selected === "wheat_seeds" ? "R 在脚下播种" : selected === "campfire" || selected === "bed" || selected === "furnace" || selected === "chest" ? "右键放置 · R 使用" : "左键采集 · 右键放置"}</span></div>
       </section>
 
       <div className="touch-controls" aria-label="触屏控制">
@@ -997,8 +1108,8 @@ export default function Home() {
             <div className="logo-mark"><span>◆</span><i>◆</i></div>
             <p className="eyebrow">程序生成 · 自由建造 · 本机存档</p>
             <h1>方界纪元</h1>
-            <p>一片由方块构成的未知群岛正在等待你。采集资源、制作武器、点燃营火，在昼夜、天气与生物威胁中建立自己的庇护所。</p>
-            <div className="start-features"><span>⚔ 生存战斗</span><span>☂ 动态天气</span><span>♨ 营火与床</span></div>
+            <p>一片由方块构成的未知群岛正在等待你。开采铁矿、经营农田、锻造装备，并寻找散落在世界边缘的古老补给箱。</p>
+            <div className="start-features"><span>⚒ 铁器锻造</span><span>♠ 农耕成长</span><span>▤ 遗迹探索</span></div>
             <button className="primary-button" onClick={() => { setStarted(true); setGuide(false); showToast("欢迎来到方界纪元"); }}>生成新世界 <kbd>ENTER</kbd></button>
             {hasSave && <button className="secondary-button" onClick={() => { loadGame(); setStarted(true); setGuide(false); }}>继续上次存档</button>}
             <small className="legal">原创浏览器像素沙盒原型 · 世界数据仅保存在此设备</small>
@@ -1011,7 +1122,7 @@ export default function Home() {
           <div className="guide-card pixel-panel" onMouseDown={(e) => e.stopPropagation()}>
             <button className="close" onClick={() => setGuide(false)}>×</button>
             <p className="eyebrow">冒险者手册</p><h2>开始探索</h2>
-            <div className="guide-grid"><div><kbd>W A S D</kbd><b>移动</b><small>Shift 可加速奔跑</small></div><div><kbd>左键 / F</kbd><b>采集 / 攻击</b><small>Q 装备石剑，夜间史莱姆会追击</small></div><div><kbd>右键 / R</kbd><b>放置 / 使用</b><small>营火烹饪，床设置出生点并跳过夜晚</small></div><div><kbd>C / E</kbd><b>合成 / 进食</b><small>烤肉优先于苹果恢复状态</small></div></div>
+            <div className="guide-grid"><div><kbd>W A S D</kbd><b>移动</b><small>Shift 可加速奔跑</small></div><div><kbd>左键 / F</kbd><b>采集 / 攻击</b><small>Q 自动装备当前最佳剑</small></div><div><kbd>右键 / R</kbd><b>放置 / 使用</b><small>熔炼、开箱、收获和播种都用 R</small></div><div><kbd>C / E / G</kbd><b>合成 / 进食 / 种子</b><small>种植小麦并制作面包</small></div></div>
             <button className="primary-button" onClick={() => setGuide(false)}>我准备好了</button>
           </div>
         </div>
@@ -1025,7 +1136,7 @@ export default function Home() {
 
       {started && dead && (
         <div className="overlay death-overlay">
-          <div className="death-card pixel-panel"><p className="eyebrow">旅途尚未结束</p><h2>你倒下了</h2><p>你会回到安全出生点，并遗失四分之一的普通建造材料。石镐、火把和苹果将被保留。</p><button className="primary-button" onClick={respawn}>在出生点重生</button></div>
+          <div className="death-card pixel-panel"><p className="eyebrow">旅途尚未结束</p><h2>你倒下了</h2><p>你会回到安全出生点，并遗失四分之一的普通建造材料。装备、食物、铁锭与种子会保留。</p><button className="primary-button" onClick={respawn}>在出生点重生</button></div>
         </div>
       )}
 
@@ -1040,8 +1151,13 @@ export default function Home() {
               <button onClick={() => craft("sword")}><i className="recipe-icon sword">†</i><span><b>石剑</b><small>圆石 ×2 · 原木 ×1 · 伤害 2</small></span><em>{inventory.stone_sword > 0 ? `耐久 ${tool.stoneSwordDurability}` : inventory.stone >= 2 && inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
               <button onClick={() => craft("campfire")}><i className="recipe-icon campfire">♨</i><span><b>营火</b><small>原木 ×2 · 煤矿 ×1 · 烹饪生肉</small></span><em>{inventory.wood >= 2 && inventory.coal >= 1 ? "可制作" : "材料不足"}</em></button>
               <button onClick={() => craft("bed")}><i className="recipe-icon bed">▰</i><span><b>旅行床</b><small>木板 ×3 · 树叶 ×3 · 安睡至清晨</small></span><em>{inventory.plank >= 3 && inventory.leaves >= 3 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("furnace")}><i className="recipe-icon furnace">▣</i><span><b>熔炉</b><small>圆石 ×8 · 熔炼铁矿石</small></span><em>{inventory.stone >= 8 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("chest")}><i className="recipe-icon chest">▤</i><span><b>储物箱</b><small>木板 ×8 · 装饰与营地标记</small></span><em>{inventory.plank >= 8 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("iron_pick")}><i className="recipe-icon iron">⚒</i><span><b>铁镐</b><small>铁锭 ×3 · 原木 ×2 · 耐久 {IRON_PICKAXE_MAX_DURABILITY}</small></span><em>{progression.level < 2 ? "等级 2 解锁" : inventory.iron_pickaxe > 0 ? `耐久 ${tool.ironPickaxeDurability}` : inventory.iron_ingot >= 3 && inventory.wood >= 2 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("iron_sword")}><i className="recipe-icon iron">†</i><span><b>铁剑</b><small>铁锭 ×2 · 原木 ×1 · 伤害 3</small></span><em>{progression.level < 2 ? "等级 2 解锁" : inventory.iron_sword > 0 ? `耐久 ${tool.ironSwordDurability}` : inventory.iron_ingot >= 2 && inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("bread")}><i className="recipe-icon bread">◒</i><span><b>面包</b><small>小麦 ×3 · 恢复 4 点饱食</small></span><em>{inventory.wheat >= 3 ? "可制作" : "材料不足"}</em></button>
             </div>
-            <p className="craft-tip">提示：F 攻击，R 使用营火或床；暴风雨期间史莱姆也会在白天攻击。</p>
+            <p className="craft-tip">提示：放置熔炉后按 R 冶炼；装备种子按 R 播种，成熟后再次按 R 收获。</p>
           </div>
         </div>
       )}

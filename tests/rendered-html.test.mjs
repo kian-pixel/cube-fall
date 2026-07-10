@@ -27,6 +27,9 @@ test("server-renders the Cubefall game shell and metadata", async () => {
   assert.match(html, /选择石镐/);
   assert.match(html, /选择石剑/);
   assert.match(html, /选择营火/);
+  assert.match(html, /选择熔炉/);
+  assert.match(html, /选择铁剑/);
+  assert.match(html, /远行日志/);
   assert.match(html, /og:image/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 });
