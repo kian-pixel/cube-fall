@@ -1,98 +1,56 @@
-# vinext-starter
+# 方界纪元（Cubefall）
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+《方界纪元》是一款直接在浏览器运行的原创等距像素沙盒游戏。玩家可以探索程序生成的 42×42 群岛，采集资源、制作工具、放置火把并建造庇护所，同时管理生命与饱食度。
 
-## Prerequisites
+## 核心玩法
 
-- Node.js `>=22.13.0`
+- 草甸、海岸、浅海和霜岩高地等程序生成群系
+- 方块采集、放置、快捷栏和探索任务
+- 真实石镐配方与 64 点工具耐久
+- 可放置、可回收并在夜间提供局部照明的火把
+- 昼夜循环、饥饿伤害、死亡与出生点重生
+- 桌面键鼠和移动端触屏操作
+- 浏览器本机自动存档，以及 V2 存档到 V3 的自动迁移
 
-## Quick Start
+## 操作方式
+
+### 桌面端
+
+- `W A S D` 或方向键：移动
+- `Shift`：奔跑
+- 左键：采集目标方块
+- 右键：放置当前物品
+- `1`—`9`、`0`：切换快捷栏
+- `C`：打开工作台
+- `E`：吃苹果
+- `Esc`：暂停或关闭当前面板
+
+石头和煤矿必须在快捷栏中装备石镐后才能采集。
+
+### 移动端
+
+使用左侧方向键移动。右侧选择“采集”或“放置”模式，然后直接点击世界中的目标方块。方向键支持指针捕获和取消，不会在手指滑出时持续移动。
+
+## 存档规则
+
+- V3 存档键：`cubefall-world-v3`
+- 每 20 秒自动保存，并在暂停、页面隐藏或关闭前再次保存
+- 如果检测到旧版 `cubefall-world-v2`，游戏会校验并迁移到 V3，同时保留旧存档作为备份
+- 损坏存档不会部分载入；游戏会回到安全的新世界并显示提示
+- 世界数据仅保存在当前浏览器和设备中
+
+## 死亡规则
+
+饱食度归零后会持续损失生命。生命归零时，玩家回到安全出生点并恢复状态；普通建造材料各损失向下取整的 25%，石镐、火把和苹果保留。
+
+## 本地开发
+
+需要 Node.js `>=22.13.0`。
 
 ```bash
 npm install
 npm run dev
-npm run build
+npm test
 ```
 
-This starter does not use `wrangler.jsonc`.
-
-## Included Shape
-
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
-
-## Workspace Auth Headers
-
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
-```
-
-## Optional Dispatch-Owned ChatGPT Sign-In
-
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
-
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
-
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
-
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
-
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
-
-## Useful Commands
-
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
-
-## Learn More
-
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+`npm test` 会先生成生产构建，再运行页面渲染、存档迁移、合成、采集、火把和死亡惩罚测试。

@@ -8,7 +8,7 @@ button { font: inherit; }
 button:focus-visible { outline: 3px solid #fff1a8; outline-offset: 3px; }
 .game-shell { position: relative; width: 100vw; height: 100vh; min-height: 560px; overflow: hidden; background: #5b9cab; user-select: none; }
 .game-shell::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(rgba(255,255,255,.025) 50%, rgba(0,0,0,.035) 50%); background-size: 100% 4px; mix-blend-mode: overlay; }
-.world-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+.world-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
 .pixel-panel { background: var(--panel); border: 2px solid rgba(238, 226, 191, .28); box-shadow: inset 0 0 0 2px rgba(0,0,0,.22), 0 6px 18px rgba(9,14,13,.26); backdrop-filter: blur(8px); }
 .topbar { position: absolute; z-index: 4; top: 18px; left: 22px; right: 22px; min-height: 64px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 8px 10px 8px 16px; border-radius: 4px; }
 .brand { display: flex; align-items: center; gap: 11px; }
@@ -83,13 +83,17 @@ h2 { font-size: 24px; }
 .secondary-button { margin-top: 8px; background: #303d39; color: #c9d4ce; border: 1px solid #52635d; }
 .legal { display: block; margin-top: 19px; color: #62736d; font-size: 8px; }
 .soft-overlay { background: rgba(10,15,14,.56); }
-.guide-card, .craft-card, .pause-card { position: relative; width: min(520px, calc(100vw - 30px)); padding: 28px; border-color: #73643d; }
+.guide-card, .craft-card, .pause-card, .death-card { position: relative; width: min(520px, calc(100vw - 30px)); padding: 28px; border-color: #73643d; }
 .close { position: absolute; top: 10px; right: 10px; }
 .guide-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 23px 0; }
 .guide-grid > div { padding: 13px; border: 1px solid #43514d; background: #222c29; }
 .guide-grid kbd, .guide-grid b, .guide-grid small { display: block; }
 .guide-grid kbd { color: #efc65b; font-size: 11px; }.guide-grid b { margin: 9px 0 4px; font-size: 11px; }.guide-grid small { color: #849790; font-size: 9px; }
 .pause-card { text-align: center; max-width: 390px; }.pause-card h2 { margin: 8px 0 23px; font-size: 21px; }
+.death-overlay { background: radial-gradient(circle at center, rgba(91,35,31,.45), rgba(8,12,11,.88)); }
+.death-card { max-width: 430px; text-align: center; border-color: #9b5445; box-shadow: inset 0 0 0 3px #372522, 0 18px 60px rgba(0,0,0,.55); }
+.death-card h2 { margin: 8px 0 15px; color: #f0d5c7; font-size: 28px; }
+.death-card > p:not(.eyebrow) { margin: 0 0 22px; color: #bca9a0; font: 12px/1.7 system-ui, sans-serif; }
 .craft-card h2 { margin-bottom: 19px; }
 .recipes { display: grid; gap: 7px; }
 .recipes button { display: grid; grid-template-columns: 44px 1fr auto; align-items: center; gap: 10px; min-height: 64px; padding: 8px 12px; background: #222c29; border: 1px solid #465550; color: #dfe5df; text-align: left; cursor: pointer; }
@@ -114,7 +118,11 @@ h2 { font-size: 24px; }
   .crosshair { display: none; }
   .touch-controls { display: flex; position: absolute; z-index: 5; left: 14px; right: 14px; bottom: 92px; justify-content: space-between; align-items: flex-end; pointer-events: none; }
   .dpad, .touch-actions { pointer-events: auto; }.dpad { display: grid; grid-template-columns: repeat(3, 44px); grid-template-rows: repeat(2, 44px); gap: 3px; }.dpad button { background: rgba(25,35,32,.72); border: 1px solid rgba(255,255,255,.25); color: white; }.dpad button:first-child { grid-column: 2; }.dpad button:nth-child(2) { grid-column: 1; }.dpad button:nth-child(3) { grid-column: 2; }.dpad button:nth-child(4) { grid-column: 3; }
-  .touch-actions { display: flex; gap: 7px; }.touch-actions button { width: 50px; height: 50px; border-radius: 50%; background: rgba(32,43,39,.76); border: 2px solid rgba(240,202,91,.5); color: #f3cb5d; }
+  .touch-actions { display: flex; gap: 7px; align-items: flex-end; }
+  .touch-actions .round-action { width: 50px; height: 50px; border-radius: 50%; background: rgba(32,43,39,.82); border: 2px solid rgba(240,202,91,.5); color: #f3cb5d; }
+  .touch-mode { display: grid; gap: 4px; padding: 4px; background: rgba(21,30,27,.78); border: 1px solid rgba(255,255,255,.18); }
+  .touch-mode button { width: 54px; height: 25px; padding: 0; border: 1px solid #596761; border-radius: 0; background: #293632; color: #aebdb6; font-size: 9px; }
+  .touch-mode button.active { background: #d7a436; border-color: #f2d36f; color: #17201e; font-weight: bold; }
 }
 
 @media (max-width: 560px) {
@@ -123,7 +131,7 @@ h2 { font-size: 24px; }
   .vitals { width: 166px; padding: 8px 9px; }.pips { font-size: 11px; gap: 2px; }.vital-row { grid-template-columns: 34px 1fr; }
   .eat-button { display: none; }.toast { top: 153px; white-space: nowrap; }
   .start-card { padding: 25px 20px 22px; }.start-card > p:not(.eyebrow) { font-size: 12px; }.start-features { margin: 14px 0; }.logo-mark { transform: scale(.8); margin-bottom: 0; }
-  .guide-card, .craft-card { padding: 22px 17px; }.guide-grid { grid-template-columns: 1fr; max-height: 47vh; overflow: auto; }.recipes button { grid-template-columns: 40px 1fr; }.recipes em { display: none; }
+  .guide-card, .craft-card, .death-card { padding: 22px 17px; }.guide-grid { grid-template-columns: 1fr; max-height: 47vh; overflow: auto; }.recipes button { grid-template-columns: 40px 1fr; }.recipes em { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }

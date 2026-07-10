@@ -1,26 +1,38 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
-type BlockId = "grass" | "dirt" | "stone" | "sand" | "wood" | "leaves" | "coal" | "plank";
-type Terrain = BlockId | "water" | "snow";
-type Inventory = Record<BlockId | "apple", number>;
-
-type Tile = {
-  height: number;
-  terrain: Terrain;
-  tree?: boolean;
-  ore?: boolean;
-};
+import {
+  DEFAULT_INVENTORY,
+  DEFAULT_SPAWN,
+  SAVE_KEY_V2,
+  SAVE_KEY_V3,
+  TOOL_MAX_DURABILITY,
+  WORLD_SIZE,
+  applyDeathPenalty,
+  craftItem,
+  decodeSave,
+  findSafeSpawn,
+  generateWorld,
+  mineTile,
+  placeItem,
+  seededNoise,
+  type BlockId,
+  type CraftKind,
+  type GameStats,
+  type Inventory,
+  type ItemId,
+  type SaveGameV3,
+  type Terrain,
+  type Tile,
+  type ToolState,
+} from "./game-rules";
 
 type Mob = { id: number; x: number; y: number; dx: number; dy: number; kind: "slime" | "boar" };
 type PolygonHit = { x: number; y: number; points: [number, number][] };
 
-const WORLD_SIZE = 42;
 const TILE_W = 54;
 const TILE_H = 28;
 const BLOCK_H = 18;
-const SAVE_KEY = "cubefall-world-v2";
 
 const BLOCKS: { id: BlockId; name: string; color: string; side: string; glyph: string }[] = [
   { id: "grass", name: "草方块", color: "#79b83c", side: "#4f7f30", glyph: "▦" },
@@ -31,6 +43,12 @@ const BLOCKS: { id: BlockId; name: string; color: string; side: string; glyph: s
   { id: "leaves", name: "树叶", color: "#4d963f", side: "#326b34", glyph: "♣" },
   { id: "coal", name: "煤矿", color: "#4c5151", side: "#292d2d", glyph: "✦" },
   { id: "plank", name: "木板", color: "#bc8446", side: "#75502d", glyph: "≡" },
+];
+
+const HOTBAR_ITEMS: { id: ItemId; name: string; color: string; side: string; glyph: string; key: string }[] = [
+  ...BLOCKS.map((block, index) => ({ ...block, key: String(index + 1) })),
+  { id: "torch", name: "火把", color: "#e8a738", side: "#8b5b2b", glyph: "†", key: "9" },
+  { id: "stone_pickaxe", name: "石镐", color: "#8a918e", side: "#4d5552", glyph: "⚒", key: "0" },
 ];
 
 const COLORS: Record<Terrain, { top: string; left: string; right: string }> = {
@@ -44,41 +62,6 @@ const COLORS: Record<Terrain, { top: string; left: string; right: string }> = {
   plank: { top: "#c38b4c", left: "#966336", right: "#754a2b" },
   water: { top: "#4ca5c9", left: "#307da3", right: "#286c91" },
   snow: { top: "#e7f1ee", left: "#b8cbca", right: "#97b1b4" },
-};
-
-function seededNoise(x: number, y: number, seed: number) {
-  const n = Math.sin(x * 12.9898 + y * 78.233 + seed * 0.1337) * 43758.5453;
-  return n - Math.floor(n);
-}
-
-function generateWorld(seed = 7319): Tile[][] {
-  return Array.from({ length: WORLD_SIZE }, (_, x) =>
-    Array.from({ length: WORLD_SIZE }, (_, y) => {
-      const waves = Math.sin(x * 0.31) + Math.cos(y * 0.27) + Math.sin((x + y) * 0.16);
-      const detail = seededNoise(x, y, seed) * 1.7;
-      const h = Math.max(1, Math.min(6, Math.round(2.1 + waves * 0.7 + detail)));
-      const edge = Math.min(x, y, WORLD_SIZE - 1 - x, WORLD_SIZE - 1 - y);
-      const lake = waves + detail < -0.56 || edge < 2;
-      const mountain = h >= 5;
-      let terrain: Terrain = lake ? "water" : mountain ? "stone" : h <= 2 ? "sand" : "grass";
-      if (mountain && seededNoise(x + 9, y + 4, seed) > 0.72) terrain = "snow";
-      const tree = terrain === "grass" && seededNoise(x * 2, y * 3, seed) > 0.86;
-      const ore = terrain === "stone" && seededNoise(x + 19, y + 31, seed) > 0.78;
-      return { height: lake ? 1 : h, terrain, tree, ore };
-    }),
-  );
-}
-
-const defaultInventory: Inventory = {
-  grass: 12,
-  dirt: 18,
-  stone: 8,
-  sand: 8,
-  wood: 4,
-  leaves: 4,
-  coal: 0,
-  plank: 0,
-  apple: 3,
 };
 
 function pointInPoly(px: number, py: number, poly: [number, number][]) {
@@ -104,10 +87,16 @@ export default function Home() {
   const minimapRef = useRef<HTMLCanvasElement>(null);
   const worldRef = useRef<Tile[][]>(generateWorld());
   const playerRef = useRef({ x: 20, y: 20, bob: 0 });
+  const spawnRef = useRef({ ...DEFAULT_SPAWN });
   const keysRef = useRef(new Set<string>());
   const hitRef = useRef<PolygonHit[]>([]);
-  const selectedRef = useRef<BlockId>("grass");
-  const inventoryRef = useRef<Inventory>({ ...defaultInventory });
+  const targetRef = useRef<{ x: number; y: number; inRange: boolean } | null>(null);
+  const selectedRef = useRef<ItemId>("grass");
+  const inventoryRef = useRef<Inventory>({ ...DEFAULT_INVENTORY });
+  const toolRef = useRef<ToolState>({ stonePickaxeDurability: 0 });
+  const healthRef = useRef(10);
+  const hungerRef = useRef(9);
+  const statsRef = useRef<GameStats>({ mined: 0, placed: 0, distance: 0 });
   const mobsRef = useRef<Mob[]>([
     { id: 1, x: 17, y: 18, dx: 0.25, dy: 0.15, kind: "slime" },
     { id: 2, x: 24, y: 22, dx: -0.18, dy: 0.23, kind: "boar" },
@@ -117,25 +106,58 @@ export default function Home() {
   const elapsedRef = useRef(42);
   const pendingDistanceRef = useRef(0);
   const lastStatsUiRef = useRef(0);
+  const survivalTickRef = useRef(0);
   const [started, setStarted] = useState(false);
   const [hasSave, setHasSave] = useState(false);
   const [paused, setPaused] = useState(false);
   const [crafting, setCrafting] = useState(false);
   const [guide, setGuide] = useState(true);
-  const [selected, setSelected] = useState<BlockId>("grass");
-  const [inventory, setInventory] = useState<Inventory>({ ...defaultInventory });
+  const [dead, setDead] = useState(false);
+  const [touchMode, setTouchMode] = useState<"mine" | "place">("mine");
+  const [selected, setSelected] = useState<ItemId>("grass");
+  const [inventory, setInventory] = useState<Inventory>({ ...DEFAULT_INVENTORY });
+  const [tool, setTool] = useState<ToolState>({ stonePickaxeDurability: 0 });
   const [health, setHealth] = useState(10);
   const [hunger, setHunger] = useState(9);
   const [timeLabel, setTimeLabel] = useState("清晨 06:42");
   const [biome, setBiome] = useState("草甸群系");
+  const [positionLabel, setPositionLabel] = useState({ x: 20, y: 20, z: 4 });
   const [toast, setToast] = useState("世界种子 #7319 · 已生成");
-  const [stats, setStats] = useState({ mined: 0, placed: 0, distance: 0 });
+  const [stats, setStats] = useState<GameStats>({ mined: 0, placed: 0, distance: 0 });
+  const gameplayBlocked = paused || crafting || guide || dead;
 
-  const selectedBlock = useMemo(() => BLOCKS.find((block) => block.id === selected)!, [selected]);
+  const selectedItem = useMemo(() => HOTBAR_ITEMS.find((item) => item.id === selected)!, [selected]);
 
   const syncInventory = useCallback((next: Inventory) => {
     inventoryRef.current = next;
     setInventory({ ...next });
+  }, []);
+
+  const syncTool = useCallback((next: ToolState) => {
+    toolRef.current = next;
+    setTool({ ...next });
+  }, []);
+
+  const syncHealth = useCallback((next: number) => {
+    const safe = Math.max(0, Math.min(10, Math.round(next)));
+    healthRef.current = safe;
+    setHealth(safe);
+    if (safe <= 0) {
+      keysRef.current.clear();
+      setDead(true);
+    }
+  }, []);
+
+  const syncHunger = useCallback((next: number) => {
+    const safe = Math.max(0, Math.min(10, Math.round(next)));
+    hungerRef.current = safe;
+    setHunger(safe);
+  }, []);
+
+  const syncStats = useCallback((updater: (current: GameStats) => GameStats) => {
+    const next = updater(statsRef.current);
+    statsRef.current = next;
+    setStats(next);
   }, []);
 
   const showToast = useCallback((message: string) => {
@@ -143,84 +165,128 @@ export default function Home() {
     window.setTimeout(() => setToast((current) => (current === message ? "" : current)), 2100);
   }, []);
 
-  const saveGame = useCallback(() => {
+  const persistGame = useCallback((notify = false) => {
     try {
-      const payload = {
+      const payload: SaveGameV3 = {
+        version: 3,
         world: worldRef.current,
         player: playerRef.current,
+        spawn: spawnRef.current,
         inventory: inventoryRef.current,
-        stats,
-        health,
-        hunger,
+        tool: toolRef.current,
+        stats: statsRef.current,
+        health: healthRef.current,
+        hunger: hungerRef.current,
         elapsed: elapsedRef.current,
       };
-      localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
-      showToast("世界已保存到本机");
-    } catch {
-      showToast("存档失败：浏览器存储不可用");
-    }
-  }, [health, hunger, showToast, stats]);
-
-  const loadGame = useCallback(() => {
-    try {
-      const raw = localStorage.getItem(SAVE_KEY);
-      if (!raw) return false;
-      const data = JSON.parse(raw);
-      if (data.world?.length === WORLD_SIZE) worldRef.current = data.world;
-      if (data.player) playerRef.current = data.player;
-      if (data.inventory) syncInventory({ ...defaultInventory, ...data.inventory });
-      if (data.stats) setStats(data.stats);
-      if (typeof data.health === "number") setHealth(data.health);
-      if (typeof data.hunger === "number") setHunger(data.hunger);
-      if (typeof data.elapsed === "number") elapsedRef.current = data.elapsed;
-      showToast("已继续上次的世界");
+      localStorage.setItem(SAVE_KEY_V3, JSON.stringify(payload));
+      if (notify) showToast("世界已保存到本机");
       return true;
     } catch {
+      if (notify) showToast("存档失败：浏览器存储不可用");
       return false;
     }
-  }, [showToast, syncInventory]);
+  }, [showToast]);
 
-  const selectBlock = useCallback((id: BlockId) => {
+  const saveGame = useCallback(() => persistGame(true), [persistGame]);
+
+  const applySave = useCallback((save: SaveGameV3) => {
+    worldRef.current = save.world;
+    playerRef.current = { ...save.player, bob: 0 };
+    spawnRef.current = { ...save.spawn };
+    elapsedRef.current = save.elapsed;
+    syncInventory(save.inventory);
+    syncTool(save.tool);
+    syncStats(() => save.stats);
+    syncHealth(save.health);
+    syncHunger(save.hunger);
+    setDead(save.health <= 0);
+  }, [syncHealth, syncHunger, syncInventory, syncStats, syncTool]);
+
+  const loadGame = useCallback(() => {
+    let corruptFound = false;
+    try {
+      const candidates = [
+        { key: SAVE_KEY_V3, migrated: false },
+        { key: SAVE_KEY_V2, migrated: true },
+      ];
+      for (const candidate of candidates) {
+        const raw = localStorage.getItem(candidate.key);
+        if (!raw) continue;
+        try {
+          const decoded = decodeSave(JSON.parse(raw));
+          if (!decoded) {
+            corruptFound = true;
+            continue;
+          }
+          applySave(decoded.save);
+          if (decoded.migrated || candidate.migrated) {
+            localStorage.setItem(SAVE_KEY_V3, JSON.stringify(decoded.save));
+            showToast(corruptFound ? "新存档损坏，已从旧版备份恢复" : "旧存档已安全升级到 V3");
+          } else {
+            showToast("已继续上次的世界");
+          }
+          setHasSave(true);
+          return true;
+        } catch {
+          corruptFound = true;
+        }
+      }
+    } catch {
+      corruptFound = true;
+    }
+    if (corruptFound) showToast("存档损坏，已回到安全的新世界");
+    return false;
+  }, [applySave, showToast]);
+
+  const selectItem = useCallback((id: ItemId) => {
     selectedRef.current = id;
     setSelected(id);
   }, []);
 
   const eatApple = useCallback(() => {
     const inv = inventoryRef.current;
-    if (inv.apple <= 0 || hunger >= 10) return showToast(inv.apple <= 0 ? "背包里没有苹果" : "你现在并不饿");
+    if (inv.apple <= 0 || hungerRef.current >= 10) return showToast(inv.apple <= 0 ? "背包里没有苹果" : "你现在并不饿");
     syncInventory({ ...inv, apple: inv.apple - 1 });
-    setHunger((v) => Math.min(10, v + 3));
-    setHealth((v) => Math.min(10, v + 1));
+    syncHunger(hungerRef.current + 3);
+    syncHealth(healthRef.current + 1);
     showToast("吃下苹果 · 饱食度恢复");
-  }, [hunger, showToast, syncInventory]);
+  }, [showToast, syncHealth, syncHunger, syncInventory]);
 
-  const craft = useCallback((kind: "plank" | "torch" | "pick") => {
-    const inv = inventoryRef.current;
-    if (kind === "plank" && inv.wood >= 1) {
-      syncInventory({ ...inv, wood: inv.wood - 1, plank: inv.plank + 4 });
-      showToast("合成成功：木板 ×4");
-      return;
+  const craft = useCallback((kind: CraftKind) => {
+    const result = craftItem(kind, inventoryRef.current, toolRef.current);
+    if (result.ok) {
+      syncInventory(result.inventory);
+      syncTool(result.tool);
+      if (kind === "torch") selectItem("torch");
+      if (kind === "pick") selectItem("stone_pickaxe");
     }
-    if (kind === "torch" && inv.coal >= 1 && inv.wood >= 1) {
-      syncInventory({ ...inv, coal: inv.coal - 1, wood: inv.wood - 1 });
-      showToast("合成成功：火把 ×4（探索加成）");
-      return;
-    }
-    if (kind === "pick" && inv.stone >= 3 && inv.wood >= 2) {
-      syncInventory({ ...inv, stone: inv.stone - 3, wood: inv.wood - 2 });
-      showToast("合成成功：石镐（采集加成）");
-      return;
-    }
-    showToast("材料不足，先去采集吧");
-  }, [showToast, syncInventory]);
+    showToast(result.message);
+  }, [selectItem, showToast, syncInventory, syncTool]);
 
-  const useActionAt = useCallback((clientX: number, clientY: number, place: boolean) => {
+  const findHitAt = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
-    if (!canvas || paused || !started) return;
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const x = ((clientX - rect.left) / rect.width) * canvas.width;
     const y = ((clientY - rect.top) / rect.height) * canvas.height;
-    const hit = [...hitRef.current].reverse().find((tile) => pointInPoly(x, y, tile.points));
+    return [...hitRef.current].reverse().find((tile) => pointInPoly(x, y, tile.points)) ?? null;
+  }, []);
+
+  const updateTargetAt = useCallback((clientX: number, clientY: number) => {
+    const hit = findHitAt(clientX, clientY);
+    if (!hit) {
+      targetRef.current = null;
+      return null;
+    }
+    const distance = Math.hypot(hit.x - playerRef.current.x, hit.y - playerRef.current.y);
+    targetRef.current = { x: hit.x, y: hit.y, inRange: distance <= 4.6 };
+    return hit;
+  }, [findHitAt]);
+
+  const performActionAt = useCallback((clientX: number, clientY: number, place: boolean) => {
+    if (gameplayBlocked || !started) return;
+    const hit = updateTargetAt(clientX, clientY);
     if (!hit) return;
     const tile = worldRef.current[hit.x]?.[hit.y];
     if (!tile) return;
@@ -228,53 +294,67 @@ export default function Home() {
     if (distance > 4.6) return showToast("太远了，靠近一点");
 
     if (place) {
-      const id = selectedRef.current;
-      if (inventoryRef.current[id] <= 0) return showToast(`${BLOCKS.find((b) => b.id === id)?.name}数量不足`);
-      if (tile.height >= 7 || Math.hypot(hit.x - playerRef.current.x, hit.y - playerRef.current.y) < 0.8) return;
-      tile.height += 1;
-      tile.terrain = id;
-      tile.tree = false;
-      syncInventory({ ...inventoryRef.current, [id]: inventoryRef.current[id] - 1 });
-      setStats((s) => ({ ...s, placed: s.placed + 1 }));
-      showToast(`放置了 ${BLOCKS.find((b) => b.id === id)?.name}`);
+      if (distance < 0.8 && selectedRef.current !== "torch") return showToast("不能在自己脚下放置方块");
+      const result = placeItem(tile, selectedRef.current, inventoryRef.current);
+      if (!result.ok) return showToast(result.message);
+      worldRef.current[hit.x][hit.y] = result.tile;
+      syncInventory(result.inventory);
+      syncStats((current) => ({ ...current, placed: current.placed + 1 }));
+      showToast(result.message);
     } else {
-      if (tile.terrain === "water" || tile.height <= 1) return showToast("这里不能继续采集");
-      const mined: BlockId = tile.tree ? "wood" : tile.ore ? "coal" : tile.terrain === "snow" ? "stone" : tile.terrain as BlockId;
-      tile.tree = false;
-      tile.ore = false;
-      tile.height -= 1;
-      if (tile.height <= 2 && tile.terrain === "stone") tile.terrain = "dirt";
-      syncInventory({ ...inventoryRef.current, [mined]: inventoryRef.current[mined] + 1 });
-      setStats((s) => ({ ...s, mined: s.mined + 1 }));
-      showToast(`获得 ${BLOCKS.find((b) => b.id === mined)?.name}`);
+      const result = mineTile(tile, selectedRef.current, inventoryRef.current, toolRef.current);
+      if (!result.ok) return showToast(result.message);
+      worldRef.current[hit.x][hit.y] = result.tile;
+      syncInventory(result.inventory);
+      syncTool(result.tool);
+      syncStats((current) => ({ ...current, mined: current.mined + 1 }));
+      const name = result.mined ? HOTBAR_ITEMS.find((item) => item.id === result.mined)?.name : "资源";
+      showToast(result.message.replace(String(result.mined), name || "资源"));
     }
-  }, [paused, showToast, started, syncInventory]);
+  }, [gameplayBlocked, showToast, started, syncInventory, syncStats, syncTool, updateTargetAt]);
 
   useEffect(() => {
-    const saved = localStorage.getItem(SAVE_KEY);
-    if (saved) {
+    const saved = localStorage.getItem(SAVE_KEY_V3) || localStorage.getItem(SAVE_KEY_V2);
+    if (!saved) return;
+    const timer = window.setTimeout(() => {
       setHasSave(true);
       setToast("检测到本机存档 · 可选择继续");
-    }
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
     const down = (event: KeyboardEvent) => {
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(event.key)) event.preventDefault();
+      if (event.key === "Escape" && started && !dead) {
+        keysRef.current.clear();
+        if (crafting) setCrafting(false);
+        else if (guide) setGuide(false);
+        else setPaused((value) => {
+          const next = !value;
+          if (next) persistGame(false);
+          return next;
+        });
+        return;
+      }
+      if (!started || gameplayBlocked) return;
       keysRef.current.add(event.key.toLowerCase());
-      if (event.key >= "1" && event.key <= "8") selectBlock(BLOCKS[Number(event.key) - 1].id);
-      if (event.key.toLowerCase() === "c") setCrafting((v) => !v);
+      if (event.key >= "1" && event.key <= "9") selectItem(HOTBAR_ITEMS[Number(event.key) - 1].id);
+      if (event.key === "0") selectItem("stone_pickaxe");
+      if (event.key.toLowerCase() === "c") { keysRef.current.clear(); setCrafting(true); }
       if (event.key.toLowerCase() === "e") eatApple();
-      if (event.key === "Escape") setPaused((v) => !v);
     };
     const up = (event: KeyboardEvent) => keysRef.current.delete(event.key.toLowerCase());
+    const clearKeys = () => keysRef.current.clear();
     window.addEventListener("keydown", down, { passive: false });
     window.addEventListener("keyup", up);
+    window.addEventListener("blur", clearKeys);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", clearKeys);
     };
-  }, [eatApple, selectBlock]);
+  }, [crafting, dead, eatApple, gameplayBlocked, guide, persistGame, selectItem, started]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -307,10 +387,10 @@ export default function Home() {
     const frame = (now: number) => {
       const dt = Math.min(0.04, (now - (lastRef.current || now)) / 1000);
       lastRef.current = now;
-      if (started && !paused) elapsedRef.current += dt;
+      if (started && !gameplayBlocked) elapsedRef.current += dt;
 
       const p = playerRef.current;
-      if (started && !paused) {
+      if (started && !gameplayBlocked) {
         let vx = 0;
         let vy = 0;
         const keys = keysRef.current;
@@ -334,7 +414,7 @@ export default function Home() {
           const travelled = pendingDistanceRef.current;
           pendingDistanceRef.current = 0;
           lastStatsUiRef.current = now;
-          setStats((s) => ({ ...s, distance: s.distance + travelled }));
+          syncStats((current) => ({ ...current, distance: current.distance + travelled }));
         }
         p.bob = (vx || vy) ? Math.sin(now * 0.012) * 2 : 0;
 
@@ -378,6 +458,20 @@ export default function Home() {
       const maxX = Math.min(WORLD_SIZE - 1, Math.ceil(p.x + radius));
       const minY = Math.max(0, Math.floor(p.y - radius));
       const maxY = Math.min(WORLD_SIZE - 1, Math.ceil(p.y + radius));
+      const visibleTorches: { x: number; y: number }[] = [];
+      for (let tx = minX; tx <= maxX; tx++) {
+        for (let ty = minY; ty <= maxY; ty++) {
+          if (worldRef.current[tx][ty].object === "torch") visibleTorches.push({ x: tx, y: ty });
+        }
+      }
+      const lightAt = (x: number, y: number) => {
+        let torchLight = 0;
+        for (const torchPosition of visibleTorches) {
+          const glow = Math.max(0, 1 - Math.hypot(x - torchPosition.x, y - torchPosition.y) / 5.5);
+          torchLight = Math.max(torchLight, glow);
+        }
+        return Math.min(1.25, light + (1 - sun) * torchLight * 0.95);
+      };
 
       for (let sum = minX + minY; sum <= maxX + maxY; sum++) {
         for (let x = minX; x <= maxX; x++) {
@@ -387,18 +481,19 @@ export default function Home() {
           const z = tile.height;
           const top = project(x, y, z);
           if (top.x < -tw || top.x > canvas.width + tw || top.y < -120 || top.y > canvas.height + 120) continue;
+          const tileLight = lightAt(x, y);
           const colors = COLORS[tile.ore ? "coal" : tile.terrain];
           const pts: [number, number][] = [
             [top.x, top.y - th / 2], [top.x + tw / 2, top.y],
             [top.x, top.y + th / 2], [top.x - tw / 2, top.y],
           ];
           const bottom = top.y + Math.max(bh, z * bh * 0.62);
-          drawDiamond(context, [[top.x - tw / 2, top.y], [top.x, top.y + th / 2], [top.x, bottom + th / 2], [top.x - tw / 2, bottom]], shade(colors.left, light));
-          drawDiamond(context, [[top.x + tw / 2, top.y], [top.x, top.y + th / 2], [top.x, bottom + th / 2], [top.x + tw / 2, bottom]], shade(colors.right, light));
-          drawDiamond(context, pts, shade(colors.top, light));
+          drawDiamond(context, [[top.x - tw / 2, top.y], [top.x, top.y + th / 2], [top.x, bottom + th / 2], [top.x - tw / 2, bottom]], shade(colors.left, tileLight));
+          drawDiamond(context, [[top.x + tw / 2, top.y], [top.x, top.y + th / 2], [top.x, bottom + th / 2], [top.x + tw / 2, bottom]], shade(colors.right, tileLight));
+          drawDiamond(context, pts, shade(colors.top, tileLight));
 
           if (tile.terrain === "grass" && seededNoise(x, y, 4) > 0.52) {
-            context.fillStyle = shade("#477a31", light);
+            context.fillStyle = shade("#477a31", tileLight);
             context.fillRect(top.x - 6 * scale, top.y - 1, 3 * scale, 4 * scale);
             context.fillRect(top.x + 5 * scale, top.y + 2, 2 * scale, 3 * scale);
           }
@@ -411,12 +506,33 @@ export default function Home() {
           }
           if (tile.tree) {
             const trunk = project(x, y, z + 1.5);
-            context.fillStyle = shade("#6e492d", light);
+            context.fillStyle = shade("#6e492d", tileLight);
             context.fillRect(trunk.x - 4 * scale, trunk.y, 8 * scale, 24 * scale);
             const crown = project(x, y, z + 3.15);
-            drawDiamond(context, [[crown.x, crown.y - 18 * scale], [crown.x + 24 * scale, crown.y], [crown.x, crown.y + 18 * scale], [crown.x - 24 * scale, crown.y]], shade("#4d913b", light));
-            context.fillStyle = shade("#397331", light);
+            drawDiamond(context, [[crown.x, crown.y - 18 * scale], [crown.x + 24 * scale, crown.y], [crown.x, crown.y + 18 * scale], [crown.x - 24 * scale, crown.y]], shade("#4d913b", tileLight));
+            context.fillStyle = shade("#397331", tileLight);
             context.fillRect(crown.x - 18 * scale, crown.y, 36 * scale, 24 * scale);
+          }
+          if (tile.object === "torch") {
+            const torchPoint = project(x, y, z + 0.9);
+            const glow = context.createRadialGradient(torchPoint.x, torchPoint.y - 8 * scale, 0, torchPoint.x, torchPoint.y - 8 * scale, 26 * scale);
+            glow.addColorStop(0, "rgba(255,220,111,.55)");
+            glow.addColorStop(1, "rgba(255,174,54,0)");
+            context.fillStyle = glow;
+            context.fillRect(torchPoint.x - 28 * scale, torchPoint.y - 36 * scale, 56 * scale, 56 * scale);
+            context.fillStyle = "#704526";
+            context.fillRect(torchPoint.x - 2 * scale, torchPoint.y - 3 * scale, 4 * scale, 15 * scale);
+            context.fillStyle = now % 240 < 120 ? "#ffd45b" : "#ff9c39";
+            context.fillRect(torchPoint.x - 4 * scale, torchPoint.y - 10 * scale, 8 * scale, 8 * scale);
+          }
+          if (targetRef.current?.x === x && targetRef.current?.y === y) {
+            context.beginPath();
+            context.moveTo(...pts[0]);
+            pts.slice(1).forEach((point) => context.lineTo(...point));
+            context.closePath();
+            context.strokeStyle = targetRef.current.inRange ? "#f6df70" : "#e45f55";
+            context.lineWidth = 3 * scale;
+            context.stroke();
           }
           hitRef.current.push({ x, y, points: pts });
 
@@ -424,7 +540,7 @@ export default function Home() {
           if (mob) {
             const mp = project(mob.x, mob.y, z + 0.45);
             const color = mob.kind === "slime" ? "#74d96d" : "#b96958";
-            context.fillStyle = shade(color, light);
+            context.fillStyle = shade(color, tileLight);
             context.fillRect(mp.x - 10 * scale, mp.y - 14 * scale, 20 * scale, 16 * scale);
             context.fillStyle = "#17201f";
             context.fillRect(mp.x - 6 * scale, mp.y - 9 * scale, 3 * scale, 3 * scale);
@@ -435,13 +551,14 @@ export default function Home() {
 
       const playerTile = worldRef.current[Math.round(p.x)]?.[Math.round(p.y)];
       const pp = project(p.x, p.y, (playerTile?.height || 2) + 0.72);
+      const playerLight = lightAt(p.x, p.y);
       context.fillStyle = "rgba(17,24,23,.28)";
       context.beginPath();
       context.ellipse(pp.x, pp.y + 18 * scale, 13 * scale, 6 * scale, 0, 0, Math.PI * 2);
       context.fill();
-      context.fillStyle = shade("#273c3b", light);
+      context.fillStyle = shade("#273c3b", playerLight);
       context.fillRect(pp.x - 7 * scale, pp.y - 9 * scale + p.bob, 14 * scale, 20 * scale);
-      context.fillStyle = shade("#d79b6b", light);
+      context.fillStyle = shade("#d79b6b", playerLight);
       context.fillRect(pp.x - 7 * scale, pp.y - 22 * scale + p.bob, 14 * scale, 13 * scale);
       context.fillStyle = "#18201f";
       context.fillRect(pp.x - 4 * scale, pp.y - 18 * scale + p.bob, 3 * scale, 3 * scale);
@@ -454,6 +571,7 @@ export default function Home() {
       const nextBiome = tile?.terrain === "water" ? "浅海群系" : tile?.terrain === "sand" ? "金色海岸" : tile?.height >= 5 ? "霜岩高地" : "草甸群系";
       if (now % 700 < 24) {
         setBiome(nextBiome);
+        setPositionLabel({ x: px, y: py, z: tile?.height || 0 });
         const totalMinutes = Math.floor(cycle * 24 * 60 + 360) % (24 * 60);
         const hours = Math.floor(totalMinutes / 60);
         const mins = totalMinutes % 60;
@@ -482,26 +600,56 @@ export default function Home() {
       cancelAnimationFrame(animation);
       window.removeEventListener("resize", resize);
     };
-  }, [paused, started]);
+  }, [gameplayBlocked, started, syncStats]);
 
   useEffect(() => {
-    if (!started || paused) return;
-    const hungerTimer = window.setInterval(() => {
-      setHunger((current) => {
-        const next = Math.max(0, current - 1);
-        if (next === 0) setHealth((h) => Math.max(1, h - 1));
-        return next;
-      });
-    }, 42000);
-    const saveTimer = window.setInterval(() => {
-      try { localStorage.setItem(SAVE_KEY, JSON.stringify({ world: worldRef.current, player: playerRef.current, inventory: inventoryRef.current, stats, health, hunger, elapsed: elapsedRef.current })); } catch { /* local storage may be disabled */ }
-    }, 20000);
-    return () => { clearInterval(hungerTimer); clearInterval(saveTimer); };
-  }, [health, hunger, paused, started, stats]);
+    if (!started || gameplayBlocked) return;
+    const timer = window.setInterval(() => {
+      survivalTickRef.current += 1;
+      if (hungerRef.current <= 0) {
+        syncHealth(healthRef.current - 1);
+      } else if (survivalTickRef.current % 7 === 0) {
+        syncHunger(hungerRef.current - 1);
+      }
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [gameplayBlocked, started, syncHealth, syncHunger]);
 
-  const moveTouch = (key: string, active: boolean) => {
-    if (active) keysRef.current.add(key);
-    else keysRef.current.delete(key);
+  useEffect(() => {
+    if (!started) return;
+    const saveTimer = window.setInterval(() => persistGame(false), 20000);
+    const saveBeforeLeaving = () => persistGame(false);
+    const saveWhenHidden = () => { if (document.visibilityState === "hidden") persistGame(false); };
+    window.addEventListener("pagehide", saveBeforeLeaving);
+    window.addEventListener("beforeunload", saveBeforeLeaving);
+    document.addEventListener("visibilitychange", saveWhenHidden);
+    return () => {
+      clearInterval(saveTimer);
+      window.removeEventListener("pagehide", saveBeforeLeaving);
+      window.removeEventListener("beforeunload", saveBeforeLeaving);
+      document.removeEventListener("visibilitychange", saveWhenHidden);
+    };
+  }, [persistGame, started]);
+
+  const startTouchMove = (key: string, event: React.PointerEvent<HTMLButtonElement>) => {
+    if (gameplayBlocked) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    keysRef.current.add(key);
+  };
+
+  const stopTouchMove = (key: string) => keysRef.current.delete(key);
+
+  const respawn = () => {
+    const penalty = applyDeathPenalty(inventoryRef.current);
+    const spawn = findSafeSpawn(worldRef.current, spawnRef.current);
+    spawnRef.current = spawn;
+    playerRef.current = { ...spawn, bob: 0 };
+    syncInventory(penalty.inventory);
+    syncHealth(10);
+    syncHunger(8);
+    setDead(false);
+    persistGame(false);
+    showToast(penalty.lost > 0 ? `已重生 · 遗失普通材料 ${penalty.lost} 件` : "已在出生点重生");
   };
 
   return (
@@ -511,7 +659,16 @@ export default function Home() {
         className="world-canvas"
         data-testid="world-canvas"
         aria-label="方界纪元像素世界游戏画布"
-        onMouseDown={(event) => useActionAt(event.clientX, event.clientY, event.button === 2)}
+        onPointerMove={(event) => updateTargetAt(event.clientX, event.clientY)}
+        onPointerLeave={() => { targetRef.current = null; }}
+        onPointerDown={(event) => {
+          if (event.pointerType === "touch") {
+            event.preventDefault();
+            performActionAt(event.clientX, event.clientY, touchMode === "place");
+          } else {
+            performActionAt(event.clientX, event.clientY, event.button === 2);
+          }
+        }}
         onContextMenu={(event) => event.preventDefault()}
       />
 
@@ -523,12 +680,12 @@ export default function Home() {
         <div className="world-status" aria-live="polite">
           <span><i className="sun-dot" />{timeLabel}</span>
           <span>⌖ {biome}</span>
-          <span className="desktop-only">XYZ {Math.round(playerRef.current.x)} / {Math.round(playerRef.current.y)} / {worldRef.current[Math.round(playerRef.current.x)]?.[Math.round(playerRef.current.y)]?.height || 0}</span>
+          <span className="desktop-only">XYZ {positionLabel.x} / {positionLabel.y} / {positionLabel.z}</span>
         </div>
         <div className="top-actions">
-          <button onClick={() => setGuide(true)} aria-label="打开操作指南">?</button>
+          <button onClick={() => { keysRef.current.clear(); setGuide(true); }} aria-label="打开操作指南">?</button>
           <button onClick={saveGame} aria-label="保存世界">▣</button>
-          <button onClick={() => setPaused((v) => !v)} aria-label="暂停游戏">Ⅱ</button>
+          <button onClick={() => { keysRef.current.clear(); setPaused((value) => { const next = !value; if (next) persistGame(false); return next; }); }} aria-label="暂停游戏">Ⅱ</button>
         </div>
       </header>
 
@@ -550,25 +707,32 @@ export default function Home() {
       <div className="crosshair" aria-hidden="true"><i/><i/></div>
 
       <section className="hotbar-wrap">
-        <button className="craft-button pixel-panel" onClick={() => setCrafting(true)}><span>⚒</span><b>工作台</b><small>C</small></button>
+        <button className="craft-button pixel-panel" onClick={() => { keysRef.current.clear(); setCrafting(true); }}><span>⚒</span><b>工作台</b><small>C</small></button>
         <div className="hotbar pixel-panel" aria-label="快捷物品栏">
-          {BLOCKS.map((block, index) => (
-            <button key={block.id} className={selected === block.id ? "selected" : ""} onClick={() => selectBlock(block.id)} aria-label={`选择${block.name}`}>
-              <span className="slot-key">{index + 1}</span><i style={{ "--block-color": block.color, "--block-side": block.side } as React.CSSProperties}>{block.glyph}</i><b>{inventory[block.id]}</b>
+          {HOTBAR_ITEMS.map((item) => (
+            <button key={item.id} className={selected === item.id ? "selected" : ""} onClick={() => selectItem(item.id)} aria-label={`选择${item.name}`}>
+              <span className="slot-key">{item.key}</span><i style={{ "--block-color": item.color, "--block-side": item.side } as React.CSSProperties}>{item.glyph}</i><b>{inventory[item.id]}</b>
             </button>
           ))}
         </div>
-        <div className="selected-label"><b>{selectedBlock.name}</b><span>左键采集 · 右键放置</span></div>
+        <div className="selected-label"><b>{selectedItem.name}</b><span>{selected === "stone_pickaxe" ? `耐久 ${tool.stonePickaxeDurability}/${TOOL_MAX_DURABILITY}` : "左键采集 · 右键放置"}</span></div>
       </section>
 
       <div className="touch-controls" aria-label="触屏控制">
         <div className="dpad">
-          <button onPointerDown={() => moveTouch("w", true)} onPointerUp={() => moveTouch("w", false)}>▲</button>
-          <button onPointerDown={() => moveTouch("a", true)} onPointerUp={() => moveTouch("a", false)}>◀</button>
-          <button onPointerDown={() => moveTouch("s", true)} onPointerUp={() => moveTouch("s", false)}>▼</button>
-          <button onPointerDown={() => moveTouch("d", true)} onPointerUp={() => moveTouch("d", false)}>▶</button>
+          <button onPointerDown={(event) => startTouchMove("w", event)} onPointerUp={() => stopTouchMove("w")} onPointerCancel={() => stopTouchMove("w")} onLostPointerCapture={() => stopTouchMove("w")}>▲</button>
+          <button onPointerDown={(event) => startTouchMove("a", event)} onPointerUp={() => stopTouchMove("a")} onPointerCancel={() => stopTouchMove("a")} onLostPointerCapture={() => stopTouchMove("a")}>◀</button>
+          <button onPointerDown={(event) => startTouchMove("s", event)} onPointerUp={() => stopTouchMove("s")} onPointerCancel={() => stopTouchMove("s")} onLostPointerCapture={() => stopTouchMove("s")}>▼</button>
+          <button onPointerDown={(event) => startTouchMove("d", event)} onPointerUp={() => stopTouchMove("d")} onPointerCancel={() => stopTouchMove("d")} onLostPointerCapture={() => stopTouchMove("d")}>▶</button>
         </div>
-        <div className="touch-actions"><button onClick={() => setCrafting(true)}>⚒</button><button onClick={eatApple}>●</button></div>
+        <div className="touch-actions">
+          <div className="touch-mode" aria-label="触屏操作模式">
+            <button className={touchMode === "mine" ? "active" : ""} onClick={() => setTouchMode("mine")} aria-pressed={touchMode === "mine"}>采集</button>
+            <button className={touchMode === "place" ? "active" : ""} onClick={() => setTouchMode("place")} aria-pressed={touchMode === "place"}>放置</button>
+          </div>
+          <button className="round-action" onClick={() => { keysRef.current.clear(); setCrafting(true); }} aria-label="打开工作台">⚒</button>
+          <button className="round-action" onClick={eatApple} aria-label="吃苹果">●</button>
+        </div>
       </div>
 
       {!started && (
@@ -591,7 +755,7 @@ export default function Home() {
           <div className="guide-card pixel-panel" onMouseDown={(e) => e.stopPropagation()}>
             <button className="close" onClick={() => setGuide(false)}>×</button>
             <p className="eyebrow">冒险者手册</p><h2>开始探索</h2>
-            <div className="guide-grid"><div><kbd>W A S D</kbd><b>移动</b><small>Shift 可加速奔跑</small></div><div><kbd>左键</kbd><b>采集</b><small>靠近目标方块后操作</small></div><div><kbd>右键</kbd><b>放置</b><small>使用当前快捷栏方块</small></div><div><kbd>C / E</kbd><b>合成 / 进食</b><small>数字键 1—8 切换物品</small></div></div>
+            <div className="guide-grid"><div><kbd>W A S D</kbd><b>移动</b><small>Shift 可加速奔跑</small></div><div><kbd>左键</kbd><b>采集</b><small>石头与煤矿需要石镐</small></div><div><kbd>右键</kbd><b>放置</b><small>火把会在夜间提供照明</small></div><div><kbd>C / E</kbd><b>合成 / 进食</b><small>数字键 1—0 切换物品</small></div></div>
             <button className="primary-button" onClick={() => setGuide(false)}>我准备好了</button>
           </div>
         </div>
@@ -603,14 +767,20 @@ export default function Home() {
         </div>
       )}
 
+      {started && dead && (
+        <div className="overlay death-overlay">
+          <div className="death-card pixel-panel"><p className="eyebrow">旅途尚未结束</p><h2>你倒下了</h2><p>你会回到安全出生点，并遗失四分之一的普通建造材料。石镐、火把和苹果将被保留。</p><button className="primary-button" onClick={respawn}>在出生点重生</button></div>
+        </div>
+      )}
+
       {started && crafting && (
         <div className="overlay soft-overlay" onMouseDown={() => setCrafting(false)}>
           <div className="craft-card pixel-panel" onMouseDown={(e) => e.stopPropagation()}>
             <button className="close" onClick={() => setCrafting(false)}>×</button><p className="eyebrow">随身工作台</p><h2>制作配方</h2>
             <div className="recipes">
               <button onClick={() => craft("plank")}><i className="recipe-icon wood">◎</i><span><b>橡木木板 ×4</b><small>原木 ×1</small></span><em>{inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
-              <button onClick={() => craft("torch")}><i className="recipe-icon torch">†</i><span><b>火把 ×4</b><small>煤矿 ×1 · 原木 ×1</small></span><em>{inventory.coal >= 1 && inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
-              <button onClick={() => craft("pick")}><i className="recipe-icon stone">⚒</i><span><b>石镐</b><small>圆石 ×3 · 原木 ×2</small></span><em>{inventory.stone >= 3 && inventory.wood >= 2 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("torch")}><i className="recipe-icon torch">†</i><span><b>火把 ×4</b><small>煤矿 ×1 · 原木 ×1 · 夜间照明</small></span><em>{inventory.coal >= 1 && inventory.wood >= 1 ? "可制作" : "材料不足"}</em></button>
+              <button onClick={() => craft("pick")}><i className="recipe-icon stone">⚒</i><span><b>石镐</b><small>圆石 ×3 · 原木 ×2 · 耐久 {TOOL_MAX_DURABILITY}</small></span><em>{inventory.stone_pickaxe > 0 ? `耐久 ${tool.stonePickaxeDurability}` : inventory.stone >= 3 && inventory.wood >= 2 ? "可制作" : "材料不足"}</em></button>
             </div>
             <p className="craft-tip">提示：高地会生成煤矿；树木可提供原木。</p>
           </div>
