@@ -58,9 +58,17 @@ button:focus-visible { outline: 3px solid #fff1a8; outline-offset: 3px; }
 .hotbar button { position: relative; width: 55px; height: 55px; flex: 0 0 55px; padding: 0; border: 2px solid #52615c; background: #283330; color: #e9dfc8; cursor: pointer; box-shadow: inset 0 0 0 2px #1c2523; }
 .hotbar button:hover { background: #34433f; }
 .hotbar button.selected { border-color: #f0c851; transform: translateY(-5px); box-shadow: 0 5px 0 #8a5c28, inset 0 0 0 2px #fff0a4; }
-.hotbar button i { display: grid; place-items: center; width: 27px; height: 27px; margin: 10px auto 0; background: var(--block-color); border-right: 5px solid var(--block-side); border-bottom: 5px solid var(--block-side); color: rgba(255,255,255,.65); font-style: normal; font-size: 13px; text-shadow: 1px 1px rgba(0,0,0,.4); }
+.hotbar button.empty { background: #222b29; }
+.hotbar button.empty .item-picture { filter: grayscale(1); opacity: .28; }
+.item-picture { display: grid; place-items: center; width: 35px; height: 35px; margin: 6px auto 0; background: transparent; color: #f1d487; font-family: "Apple Color Emoji", "Segoe UI Emoji", sans-serif; font-style: normal; font-size: 25px; line-height: 1; filter: drop-shadow(2px 3px 0 rgba(0,0,0,.4)); }
+.item-picture.item-plank { width: 28px; height: 24px; margin-top: 12px; border: 3px solid #76502c; background: repeating-linear-gradient(#c58b49 0 5px, #9e6b38 5px 7px); color: transparent; }
+.item-picture.item-coal { font-size: 22px; filter: drop-shadow(2px 2px 0 #68736f); }
+.item-picture.item-iron_pickaxe, .item-picture.item-iron_sword { filter: drop-shadow(0 0 2px #f2ffff) drop-shadow(2px 3px 0 rgba(0,0,0,.4)); }
 .slot-key { position: absolute; top: 2px; left: 4px; color: #809089; font-size: 8px; }
-.hotbar button b { position: absolute; right: 3px; bottom: 1px; font-size: 9px; text-shadow: 1px 1px #000; }
+.item-grade { position: absolute; top: 2px; right: 3px; padding: 1px 2px; background: rgba(16,22,20,.78); color: #e5d39b; font-size: 7px; }
+.hotbar button b { position: absolute; right: 3px; bottom: 5px; font-size: 9px; text-shadow: 1px 1px #000; }
+.durability-meter { position: absolute; left: 5px; right: 17px; bottom: 3px; height: 3px; overflow: hidden; background: #141a18; }
+.durability-meter > span { display: block; height: 100%; background: linear-gradient(90deg, #d75b4e, #e0ad45 42%, #75b94e 76%); }
 .craft-button { grid-row: 1; width: 62px; border-radius: 3px; color: #dfe6de; cursor: pointer; }
 .craft-button span, .craft-button b, .craft-button small { display: block; }
 .craft-button span { font-size: 19px; color: #f0c753; }
@@ -124,7 +132,7 @@ h2 { font-size: 24px; }
   .hotbar-wrap { bottom: 12px; width: calc(100vw - 20px); grid-template-columns: 48px 1fr; }
   .craft-button { width: 48px; }
   .hotbar { overflow-x: auto; justify-content: flex-start; scrollbar-width: none; }
-  .hotbar button { width: 49px; height: 49px; flex: 0 0 49px; }.hotbar button i { margin-top: 8px; }
+  .hotbar button { width: 49px; height: 49px; flex: 0 0 49px; }.item-picture { width: 31px; height: 31px; margin-top: 5px; font-size: 22px; }.item-picture.item-plank { width: 25px; height: 21px; margin-top: 10px; }
   .selected-label { display: none; }
   .crosshair { display: none; }
   .touch-controls { display: flex; position: absolute; z-index: 5; left: 14px; right: 14px; bottom: 92px; justify-content: space-between; align-items: flex-end; pointer-events: none; }

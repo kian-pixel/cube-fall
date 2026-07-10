@@ -50,6 +50,7 @@ import {
 
 type PolygonHit = { x: number; y: number; points: [number, number][] };
 type TouchMode = "mine" | "place" | "attack";
+type MusicScene = "dawn" | "day" | "night" | "coast" | "highland" | "rain" | "storm";
 
 const TILE_W = 54;
 const TILE_H = 28;
@@ -66,21 +67,29 @@ const BLOCKS: { id: BlockId; name: string; color: string; side: string; glyph: s
   { id: "plank", name: "木板", color: "#bc8446", side: "#75502d", glyph: "≡" },
 ];
 
-const HOTBAR_ITEMS: { id: ItemId; name: string; color: string; side: string; glyph: string; key: string }[] = [
-  ...BLOCKS.map((block, index) => ({ ...block, key: String(index + 1) })),
-  { id: "torch", name: "火把", color: "#e8a738", side: "#8b5b2b", glyph: "†", key: "9" },
-  { id: "stone_pickaxe", name: "石镐", color: "#8a918e", side: "#4d5552", glyph: "⚒", key: "0" },
-  { id: "stone_sword", name: "石剑", color: "#a7adab", side: "#555e5b", glyph: "†", key: "Q" },
-  { id: "campfire", name: "营火", color: "#d96931", side: "#734026", glyph: "♨", key: "" },
-  { id: "bed", name: "旅行床", color: "#b65e55", side: "#693b38", glyph: "▰", key: "" },
-  { id: "furnace", name: "熔炉", color: "#666d6b", side: "#3d4442", glyph: "▣", key: "" },
-  { id: "chest", name: "储物箱", color: "#a96f35", side: "#654222", glyph: "▤", key: "" },
-  { id: "wheat_seeds", name: "小麦种子", color: "#87a642", side: "#526c2e", glyph: "♠", key: "" },
-  { id: "iron_pickaxe", name: "铁镐", color: "#cad2cf", side: "#68726f", glyph: "⚒", key: "" },
-  { id: "iron_sword", name: "铁剑", color: "#e1e5e2", side: "#737b78", glyph: "†", key: "" },
-  { id: "cooked_meat", name: "烤肉", color: "#a9573b", side: "#643326", glyph: "●", key: "E" },
-  { id: "bread", name: "面包", color: "#d5a84b", side: "#8a6630", glyph: "◒", key: "E" },
+const BLOCK_ICONS: Record<BlockId, string> = {
+  grass: "🌱", dirt: "🟫", stone: "🪨", sand: "🏖️", wood: "🪵", leaves: "🍃", coal: "⚫", plank: "▤",
+};
+
+const HOTBAR_ITEMS: { id: ItemId; name: string; icon: string; key: string; badge?: string }[] = [
+  ...BLOCKS.map((block, index) => ({ id: block.id, name: block.name, icon: BLOCK_ICONS[block.id], key: String(index + 1) })),
+  { id: "torch", name: "火把", icon: "🔥", key: "9" },
+  { id: "stone_pickaxe", name: "石镐", icon: "⛏️", key: "0", badge: "石" },
+  { id: "stone_sword", name: "石剑", icon: "⚔️", key: "Q", badge: "石" },
+  { id: "campfire", name: "营火", icon: "🏕️", key: "" },
+  { id: "bed", name: "旅行床", icon: "🛏️", key: "" },
+  { id: "furnace", name: "熔炉", icon: "♨️", key: "" },
+  { id: "chest", name: "储物箱", icon: "📦", key: "" },
+  { id: "wheat_seeds", name: "小麦种子", icon: "🌱", key: "G" },
+  { id: "iron_pickaxe", name: "铁镐", icon: "⛏️", key: "", badge: "铁" },
+  { id: "iron_sword", name: "铁剑", icon: "🗡️", key: "", badge: "铁" },
+  { id: "cooked_meat", name: "烤肉", icon: "🍖", key: "E" },
+  { id: "bread", name: "面包", icon: "🍞", key: "E" },
 ];
+
+const MUSIC_LABELS: Record<MusicScene, string> = {
+  dawn: "晨雾序曲", day: "方野漫步", night: "星岩低语", coast: "潮汐木笛", highland: "霜峰回声", rain: "雨落苔原", storm: "雷云脉动",
+};
 
 const ITEM_NAMES: Partial<Record<ItemId, string>> = Object.fromEntries([
   ...HOTBAR_ITEMS.map((item) => [item.id, item.name]),
@@ -120,6 +129,17 @@ function shade(hex: string, factor: number) {
   return `rgb(${r},${g},${b})`;
 }
 
+function musicSceneFor(elapsed: number, weather: WeatherState["kind"], biome: string): MusicScene {
+  if (weather === "storm") return "storm";
+  if (weather === "rain") return "rain";
+  if (isNight(elapsed)) return "night";
+  const minutes = Math.floor(((elapsed % 180) / 180) * 24 * 60 + 360) % (24 * 60);
+  if (minutes < 540) return "dawn";
+  if (biome.includes("海岸") || biome.includes("浅海")) return "coast";
+  if (biome.includes("高地")) return "highland";
+  return "day";
+}
+
 export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const minimapRef = useRef<HTMLCanvasElement>(null);
@@ -140,6 +160,10 @@ export default function Home() {
   const dropsRef = useRef<WorldDrop[]>([]);
   const weatherRef = useRef<WeatherState>({ kind: "clear", nextChangeAt: 72, lightning: 0 });
   const audioRef = useRef<AudioContext | null>(null);
+  const musicGainRef = useRef<GainNode | null>(null);
+  const musicSceneRef = useRef<MusicScene>("dawn");
+  const musicPhraseRef = useRef(0);
+  const musicNextAtRef = useRef(0);
   const lastRef = useRef(0);
   const elapsedRef = useRef(42);
   const pendingDistanceRef = useRef(0);
@@ -156,6 +180,7 @@ export default function Home() {
   const [dead, setDead] = useState(false);
   const [touchMode, setTouchMode] = useState<TouchMode>("mine");
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [musicLabel, setMusicLabel] = useState(MUSIC_LABELS.dawn);
   const [selected, setSelected] = useState<ItemId>("grass");
   const [inventory, setInventory] = useState<Inventory>({ ...DEFAULT_INVENTORY });
   const [tool, setTool] = useState<ToolState>({ stonePickaxeDurability: 0, stoneSwordDurability: 0, ironPickaxeDurability: 0, ironSwordDurability: 0 });
@@ -222,12 +247,29 @@ export default function Home() {
     setWeather({ ...next });
   }, []);
 
+  const ensureAudio = useCallback(() => {
+    try {
+      let context = audioRef.current;
+      if (!context || context.state === "closed") {
+        context = new AudioContext();
+        audioRef.current = context;
+        const musicGain = context.createGain();
+        musicGain.gain.value = 0;
+        musicGain.connect(context.destination);
+        musicGainRef.current = musicGain;
+      }
+      void context.resume();
+      return context;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const playSound = useCallback((kind: "mine" | "place" | "attack" | "hurt" | "pickup" | "cook" | "thunder") => {
     if (!soundEnabled) return;
     try {
-      const context = audioRef.current ?? new AudioContext();
-      audioRef.current = context;
-      void context.resume();
+      const context = ensureAudio();
+      if (!context) return;
       const oscillator = context.createOscillator();
       const gain = context.createGain();
       const settings = {
@@ -244,7 +286,53 @@ export default function Home() {
       oscillator.start();
       oscillator.stop(context.currentTime + settings[1]);
     } catch { /* Audio is optional and can be blocked by the browser. */ }
-  }, [soundEnabled]);
+  }, [ensureAudio, soundEnabled]);
+
+  const scheduleMusicPhrase = useCallback((scene: MusicScene, context: AudioContext) => {
+    const bus = musicGainRef.current;
+    if (!bus) return;
+    const score: Record<MusicScene, { notes: number[]; step: number; duration: number; count: number; wave: OscillatorType }> = {
+      dawn: { notes: [293.66, 369.99, 440, 554.37, 659.25], step: 1.55, duration: 2.7, count: 4, wave: "triangle" },
+      day: { notes: [261.63, 329.63, 392, 493.88, 587.33], step: 1.25, duration: 2.15, count: 5, wave: "triangle" },
+      night: { notes: [220, 277.18, 329.63, 415.3, 493.88], step: 1.9, duration: 3.5, count: 4, wave: "sine" },
+      coast: { notes: [293.66, 349.23, 440, 523.25, 698.46], step: 1.4, duration: 2.5, count: 5, wave: "sine" },
+      highland: { notes: [196, 246.94, 293.66, 392, 493.88], step: 1.6, duration: 2.8, count: 4, wave: "triangle" },
+      rain: { notes: [174.61, 220, 261.63, 329.63, 392], step: 1.75, duration: 3.2, count: 4, wave: "sine" },
+      storm: { notes: [55, 65.41, 82.41, 98], step: 2.1, duration: 3.8, count: 3, wave: "sawtooth" },
+    };
+    const arrangement = score[scene];
+    const phrase = musicPhraseRef.current++;
+    const start = context.currentTime + 0.06;
+    for (let index = 0; index < arrangement.count; index++) {
+      const roll = seededNoise(phrase, index, scene.length * 37);
+      const frequency = arrangement.notes[Math.floor(roll * arrangement.notes.length) % arrangement.notes.length];
+      const oscillator = context.createOscillator();
+      const envelope = context.createGain();
+      const filter = context.createBiquadFilter();
+      const at = start + index * arrangement.step;
+      oscillator.type = arrangement.wave;
+      oscillator.frequency.setValueAtTime(frequency, at);
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(scene === "storm" ? 420 : 1450, at);
+      envelope.gain.setValueAtTime(0.0001, at);
+      envelope.gain.exponentialRampToValueAtTime(scene === "storm" ? 0.09 : 0.16, at + 0.18);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, at + arrangement.duration);
+      oscillator.connect(filter).connect(envelope).connect(bus);
+      oscillator.start(at);
+      oscillator.stop(at + arrangement.duration + 0.05);
+    }
+  }, []);
+
+  const toggleSound = useCallback(() => {
+    setSoundEnabled((current) => {
+      const next = !current;
+      const context = next ? ensureAudio() : audioRef.current;
+      if (context && musicGainRef.current) {
+        musicGainRef.current.gain.setTargetAtTime(next ? 0.045 : 0.0001, context.currentTime, 0.12);
+      }
+      return next;
+    });
+  }, [ensureAudio]);
 
   const persistGame = useCallback((notify = false) => {
     try {
@@ -587,6 +675,29 @@ export default function Home() {
       window.removeEventListener("blur", clearKeys);
     };
   }, [attackNear, crafting, dead, eatFood, gameplayBlocked, guide, interactNearby, persistGame, selectItem, started]);
+
+  useEffect(() => {
+    if (!started) return;
+    const tick = () => {
+      const context = audioRef.current;
+      const scene = musicSceneFor(elapsedRef.current, weatherRef.current.kind, biome);
+      if (scene !== musicSceneRef.current) {
+        musicSceneRef.current = scene;
+        musicNextAtRef.current = 0;
+        setMusicLabel(MUSIC_LABELS[scene]);
+      }
+      if (!context || context.state === "closed" || !musicGainRef.current) return;
+      const volume = soundEnabled ? scene === "storm" ? 0.024 : scene === "night" ? 0.036 : 0.045 : 0.0001;
+      musicGainRef.current.gain.setTargetAtTime(volume, context.currentTime, 0.35);
+      if (!soundEnabled || context.state !== "running" || context.currentTime < musicNextAtRef.current) return;
+      scheduleMusicPhrase(scene, context);
+      const phraseLength = scene === "storm" ? 7.6 : scene === "night" || scene === "rain" ? 8.2 : 7.1;
+      musicNextAtRef.current = context.currentTime + phraseLength;
+    };
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => clearInterval(timer);
+  }, [biome, scheduleMusicPhrase, soundEnabled, started]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1041,11 +1152,12 @@ export default function Home() {
           <span><i className="sun-dot" />{timeLabel}</span>
           <span>⌖ {biome}</span>
           <span>{weather.kind === "clear" ? "☀ 晴朗" : weather.kind === "rain" ? "☂ 细雨" : "ϟ 暴风雨"}</span>
+          <span className="desktop-only">♫ {soundEnabled ? musicLabel : "音乐已静音"}</span>
           <span className="desktop-only">XYZ {positionLabel.x} / {positionLabel.y} / {positionLabel.z}</span>
         </div>
         <div className="top-actions">
           <button onClick={() => { keysRef.current.clear(); setGuide(true); }} aria-label="打开操作指南">?</button>
-          <button onClick={() => setSoundEnabled((value) => !value)} aria-label={soundEnabled ? "关闭音效" : "开启音效"}>{soundEnabled ? "♪" : "×"}</button>
+          <button onClick={toggleSound} aria-label={soundEnabled ? "关闭音乐与音效" : "开启音乐与音效"} title={soundEnabled ? `正在播放：${musicLabel}` : "音乐与音效已关闭"}>{soundEnabled ? "♫" : "×"}</button>
           <button onClick={saveGame} aria-label="保存世界">▣</button>
           <button onClick={() => { keysRef.current.clear(); setPaused((value) => { const next = !value; if (next) persistGame(false); return next; }); }} aria-label="暂停游戏">Ⅱ</button>
         </div>
@@ -1075,11 +1187,20 @@ export default function Home() {
       <section className="hotbar-wrap">
         <button className="craft-button pixel-panel" aria-label="打开工作台" onClick={() => { keysRef.current.clear(); setCrafting(true); }}><span>⚒</span><b>工作台</b><small>C</small></button>
         <div className="hotbar pixel-panel" aria-label="快捷物品栏">
-          {HOTBAR_ITEMS.map((item) => (
-            <button key={item.id} className={selected === item.id ? "selected" : ""} onClick={() => selectItem(item.id)} aria-label={`选择${item.name}`}>
-              <span className="slot-key">{item.key}</span><i style={{ "--block-color": item.color, "--block-side": item.side } as React.CSSProperties}>{item.glyph}</i><b>{inventory[item.id]}</b>
-            </button>
-          ))}
+          {HOTBAR_ITEMS.map((item) => {
+            const durability = item.id === "stone_pickaxe" ? tool.stonePickaxeDurability : item.id === "iron_pickaxe" ? tool.ironPickaxeDurability : item.id === "stone_sword" ? tool.stoneSwordDurability : item.id === "iron_sword" ? tool.ironSwordDurability : null;
+            const maximum = item.id === "stone_pickaxe" ? PICKAXE_MAX_DURABILITY : item.id === "iron_pickaxe" ? IRON_PICKAXE_MAX_DURABILITY : item.id === "stone_sword" ? SWORD_MAX_DURABILITY : item.id === "iron_sword" ? IRON_SWORD_MAX_DURABILITY : 1;
+            const empty = inventory[item.id] <= 0;
+            return (
+              <button key={item.id} className={`${selected === item.id ? "selected " : ""}${empty ? "empty" : ""}`} onClick={() => selectItem(item.id)} aria-label={`选择${item.name}${empty ? "，当前无库存" : ""}`}>
+                <span className="slot-key">{item.key}</span>
+                <i className={`item-picture item-${item.id}`} aria-hidden="true">{item.icon}</i>
+                {item.badge && <span className="item-grade">{item.badge}</span>}
+                <b>{inventory[item.id]}</b>
+                {durability !== null && !empty && <span className="durability-meter" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, durability / maximum * 100))}%` }} /></span>}
+              </button>
+            );
+          })}
         </div>
         <div className="selected-label"><b>{selectedItem.name}</b><span>{selected === "stone_pickaxe" ? `耐久 ${tool.stonePickaxeDurability}/${PICKAXE_MAX_DURABILITY}` : selected === "iron_pickaxe" ? `耐久 ${tool.ironPickaxeDurability}/${IRON_PICKAXE_MAX_DURABILITY}` : selected === "stone_sword" ? `耐久 ${tool.stoneSwordDurability}/${SWORD_MAX_DURABILITY} · F 攻击` : selected === "iron_sword" ? `耐久 ${tool.ironSwordDurability}/${IRON_SWORD_MAX_DURABILITY} · F 攻击` : selected === "wheat_seeds" ? "R 在脚下播种" : selected === "campfire" || selected === "bed" || selected === "furnace" || selected === "chest" ? "右键放置 · R 使用" : "左键采集 · 右键放置"}</span></div>
       </section>
@@ -1110,8 +1231,8 @@ export default function Home() {
             <h1>方界纪元</h1>
             <p>一片由方块构成的未知群岛正在等待你。开采铁矿、经营农田、锻造装备，并寻找散落在世界边缘的古老补给箱。</p>
             <div className="start-features"><span>⚒ 铁器锻造</span><span>♠ 农耕成长</span><span>▤ 遗迹探索</span></div>
-            <button className="primary-button" onClick={() => { setStarted(true); setGuide(false); showToast("欢迎来到方界纪元"); }}>生成新世界 <kbd>ENTER</kbd></button>
-            {hasSave && <button className="secondary-button" onClick={() => { loadGame(); setStarted(true); setGuide(false); }}>继续上次存档</button>}
+            <button className="primary-button" onClick={() => { ensureAudio(); setStarted(true); setGuide(false); showToast("欢迎来到方界纪元 · 原创场景音乐已启用"); }}>生成新世界 <kbd>ENTER</kbd></button>
+            {hasSave && <button className="secondary-button" onClick={() => { ensureAudio(); loadGame(); setStarted(true); setGuide(false); }}>继续上次存档</button>}
             <small className="legal">原创浏览器像素沙盒原型 · 世界数据仅保存在此设备</small>
           </div>
         </div>
