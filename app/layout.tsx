@@ -7,14 +7,14 @@ export async function generateMetadata(): Promise<Metadata> {
   const host = requestHeaders.get("x-forwarded-host") || requestHeaders.get("host") || "localhost:3000";
   const protocol = requestHeaders.get("x-forwarded-proto") || (host.includes("localhost") ? "http" : "https");
   const image = `${protocol}://${host}/og.png`;
-  const title = "方界纪元 · 浏览器像素沙盒";
-  const description = "采矿、锻造、农耕、战斗与遗迹探索——一款可直接在浏览器运行的原创像素生存沙盒。";
+  const title = "方界纪元 · 3D 第一人称方块生存";
+  const description = "进入近似无限的原创 3D 方块世界：采集、建造、冶炼、农耕、动作战斗，并挑战远古岩心守卫。";
 
   return {
     title,
     description,
     icons: { icon: "/favicon.svg", shortcut: "/favicon.svg" },
-    openGraph: { title, description, type: "website", images: [{ url: image, width: 1672, height: 941, alt: "方界纪元像素沙盒世界" }] },
+    openGraph: { title, description, type: "website", images: [{ url: image, width: 1536, height: 1024, alt: "方界纪元 3D 第一人称方块生存世界" }] },
     twitter: { card: "summary_large_image", title, description, images: [image] },
   };
 }
