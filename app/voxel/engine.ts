@@ -281,7 +281,7 @@ export class VoxelGameEngine implements SimulationTransport {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.98;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setAnimationLoop(null);
     this.controls = new PointerLockControls(this.camera, this.canvas);
     this.controls.pointerSpeed = 0.9;
@@ -297,6 +297,8 @@ export class VoxelGameEngine implements SimulationTransport {
     this.sun.shadow.camera.top = 42;
     this.sun.shadow.camera.bottom = -42;
     this.sun.shadow.bias = -0.00055;
+    this.sun.shadow.radius = 2.25;
+    this.sun.shadow.blurSamples = 8;
     this.moon.castShadow = false;
     this.configureQuality();
     this.createToolView();
