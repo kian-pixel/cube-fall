@@ -12,6 +12,9 @@ import { worldRepository } from "./voxel/storage";
 import { getStructureSites } from "./voxel/generation";
 import {
   DEFAULT_WORLD_SETTINGS,
+  DEFAULT_DEVICE_SETTINGS,
+  type ControlAction,
+  type DeviceSettings,
   type GraphicsQuality,
   type UiSnapshot,
   type WorldManifest,
@@ -21,7 +24,7 @@ import {
 import type { GamePanel, VoxelGameEngine } from "./voxel/engine";
 
 type Screen = "menu" | "create" | "playing";
-type Overlay = "intro" | GamePanel | null;
+type Overlay = "intro" | "guide" | "settings" | GamePanel | null;
 
 const QUALITY_LABELS: Record<GraphicsQuality, string> = {
   auto: "自动", low: "低", medium: "中", high: "高",
@@ -30,6 +33,40 @@ const QUALITY_LABELS: Record<GraphicsQuality, string> = {
 const STATION_LABELS: Record<Recipe["station"], string> = {
   hand: "随身制作", workbench: "工作台", furnace: "熔炉", campfire: "营火烹饪",
 };
+
+const CONTROL_LABELS: Record<ControlAction, string> = {
+  forward: "向前", backward: "向后", left: "向左", right: "向右", jump: "跳跃 / 上浮",
+  sprint: "奔跑", dodge: "闪避", interact: "交互", craft: "合成", inventory: "背包",
+};
+
+const ACHIEVEMENTS = [
+  ["first_blood", "第一次狩猎", "击败一只野外生物"],
+  ["pathfinder", "远行者", "探索 12 个不同区块"],
+  ["blacksmith", "山火锻造师", "制作锻铁护甲"],
+  ["armored", "披甲而行", "装备一套锻铁护甲"],
+  ["guardian", "守卫终结者", "击败远古岩心守卫"],
+  ["worldheart", "点亮世界之心", "放置岩心信标"],
+] as const;
+
+function normalizeDeviceSettings(input: Partial<DeviceSettings> | null): DeviceSettings {
+  const value = input ?? {};
+  const clamp = (number: unknown, min: number, max: number, fallback: number) => typeof number === "number" && Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
+  return {
+    fov: clamp(value.fov, 60, 100, DEFAULT_DEVICE_SETTINGS.fov),
+    mouseSensitivity: clamp(value.mouseSensitivity, 0.3, 1.8, DEFAULT_DEVICE_SETTINGS.mouseSensitivity),
+    masterVolume: clamp(value.masterVolume, 0, 1, DEFAULT_DEVICE_SETTINGS.masterVolume),
+    musicVolume: clamp(value.musicVolume, 0, 1, DEFAULT_DEVICE_SETTINGS.musicVolume),
+    effectsVolume: clamp(value.effectsVolume, 0, 1, DEFAULT_DEVICE_SETTINGS.effectsVolume),
+    subtitles: value.subtitles !== false,
+    highContrast: value.highContrast === true,
+    reducedEffects: value.reducedEffects === true,
+    bindings: { ...DEFAULT_DEVICE_SETTINGS.bindings, ...(value.bindings ?? {}) },
+  };
+}
+
+function keyLabel(code: string) {
+  return code.replace(/^Key/, "").replace(/^Digit/, "").replace("Control", "Ctrl ").replace("Shift", "Shift ").replace("Arrow", "方向 ");
+}
 
 function seedFromText(value: string) {
   if (!value.trim()) return Math.floor(Math.random() * 2_000_000_000);
@@ -68,6 +105,9 @@ export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<VoxelGameEngine | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const subtitleTimerRef = useRef<number | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
   const [screen, setScreen] = useState<Screen>("menu");
   const [worlds, setWorlds] = useState<WorldManifest[]>([]);
   const [session, setSession] = useState<WorldSession | null>(null);
@@ -81,7 +121,11 @@ export default function Home() {
   const [webglAvailable, setWebglAvailable] = useState(true);
   const [quality, setQuality] = useState<GraphicsQuality>("auto");
   const [soundEnabled, setSoundEnabled] = useState(true);
-  const [reducedEffects, setReducedEffects] = useState(false);
+  const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => ({ ...DEFAULT_DEVICE_SETTINGS, bindings: { ...DEFAULT_DEVICE_SETTINGS.bindings } }));
+  const [menuModal, setMenuModal] = useState<"about" | "settings" | null>(null);
+  const [rebinding, setRebinding] = useState<ControlAction | null>(null);
+  const [combatFeedback, setCombatFeedback] = useState<{ kind: "hit" | "hurt"; value: number } | null>(null);
+  const [subtitle, setSubtitle] = useState("");
   const [settings, setSettings] = useState<WorldSettings>(() => createFormSettings(0));
   const [seedInput, setSeedInput] = useState(String(settings.seed));
   const [swapSource, setSwapSource] = useState<number | null>(null);
@@ -125,9 +169,17 @@ export default function Home() {
       setWebglAvailable(Boolean(canvas.getContext("webgl2")));
       const savedQuality = localStorage.getItem("cubefall-graphics-quality") as GraphicsQuality | null;
       if (savedQuality && ["auto", "low", "medium", "high"].includes(savedQuality)) setQuality(savedQuality);
+      try {
+        const savedDevice = localStorage.getItem("cubefall-device-settings-v1");
+        const normalized = normalizeDeviceSettings(savedDevice ? JSON.parse(savedDevice) as Partial<DeviceSettings> : null);
+        if (localStorage.getItem("cubefall-reduced-effects") === "on" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) normalized.reducedEffects = true;
+        setDeviceSettings(normalized);
+      } catch {
+        setDeviceSettings({ ...DEFAULT_DEVICE_SETTINGS, bindings: { ...DEFAULT_DEVICE_SETTINGS.bindings } });
+      }
       setSoundEnabled(localStorage.getItem("cubefall-sound") !== "off");
-      setReducedEffects(localStorage.getItem("cubefall-reduced-effects") === "on" || window.matchMedia("(prefers-reduced-motion: reduce)").matches);
       setQaEnabled(import.meta.env.DEV && new URLSearchParams(window.location.search).get("qa") === "boss");
+      if ("serviceWorker" in navigator && import.meta.env.PROD) void navigator.serviceWorker.register("/sw.js");
       void loadWorldList();
     }, 0);
     return () => window.clearTimeout(initialization);
@@ -146,7 +198,8 @@ export default function Home() {
         player: session.player,
         patches: session.patches,
         quality,
-        reducedEffects,
+        reducedEffects: deviceSettings.reducedEffects,
+        deviceSettings,
         onSnapshot: setSnapshot,
         onToast: showToast,
         onPanel: (panel, nextStation) => {
@@ -154,6 +207,16 @@ export default function Home() {
           setOverlay(panel);
         },
         onSaveRequested: () => void saveCurrentWorld(),
+        onCombatFeedback: (kind, value) => {
+          setCombatFeedback({ kind, value });
+          if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+          feedbackTimerRef.current = window.setTimeout(() => setCombatFeedback(null), kind === "hurt" ? 420 : 230);
+        },
+        onSubtitle: (message) => {
+          setSubtitle(message);
+          if (subtitleTimerRef.current) window.clearTimeout(subtitleTimerRef.current);
+          subtitleTimerRef.current = window.setTimeout(() => setSubtitle(""), 1700);
+        },
       });
       engine.setSound(soundEnabled);
       engineRef.current = engine;
@@ -185,6 +248,33 @@ export default function Home() {
       window.removeEventListener("pagehide", leaving);
     };
   }, [saveCurrentWorld, session]);
+
+  useEffect(() => {
+    localStorage.setItem("cubefall-device-settings-v1", JSON.stringify(deviceSettings));
+    engineRef.current?.setDeviceSettings(deviceSettings);
+  }, [deviceSettings]);
+
+  useEffect(() => {
+    if (!rebinding) return;
+    const capture = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.code === "Escape") {
+        setRebinding(null);
+        return;
+      }
+      setDeviceSettings((current) => ({ ...current, bindings: { ...current.bindings, [rebinding]: event.code } }));
+      setRebinding(null);
+      showToast(`${CONTROL_LABELS[rebinding]} 已改为 ${keyLabel(event.code)}`);
+    };
+    window.addEventListener("keydown", capture, true);
+    return () => window.removeEventListener("keydown", capture, true);
+  }, [rebinding, showToast]);
+
+  useEffect(() => () => {
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    if (subtitleTimerRef.current) window.clearTimeout(subtitleTimerRef.current);
+  }, []);
 
   const openSession = useCallback((next: WorldSession) => {
     setSession(next);
@@ -251,11 +341,53 @@ export default function Home() {
   };
 
   const toggleReducedEffects = () => {
-    const next = !reducedEffects;
-    setReducedEffects(next);
+    const next = !deviceSettings.reducedEffects;
+    setDeviceSettings((current) => ({ ...current, reducedEffects: next }));
     localStorage.setItem("cubefall-reduced-effects", next ? "on" : "off");
-    engineRef.current?.setReducedEffects(next);
     showToast(next ? "已减少屏幕震动与动态效果" : "已恢复完整动态效果");
+  };
+
+  const updateDeviceSetting = <K extends keyof Omit<DeviceSettings, "bindings">>(key: K, value: DeviceSettings[K]) => {
+    setDeviceSettings((current) => ({ ...current, [key]: value }));
+  };
+
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch {
+      showToast("当前浏览器未允许全屏显示");
+    }
+  };
+
+  const exportWorld = async (world: WorldManifest) => {
+    try {
+      const backup = await worldRepository.exportWorld(world.id);
+      const blob = new Blob([JSON.stringify(backup)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${world.name.replace(/[\\/:*?"<>|]/g, "-")}-方界备份.cubefall.json`;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("世界备份已导出");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "世界导出失败");
+    }
+  };
+
+  const importWorld = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      if (file.size > 24 * 1024 * 1024) throw new Error("备份文件超过 24 MB，已拒绝导入");
+      await worldRepository.importWorld(JSON.parse(await file.text()) as unknown);
+      await loadWorldList();
+      showToast("世界备份已导入为独立存档");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "世界导入失败");
+    } finally {
+      if (importInputRef.current) importInputRef.current.value = "";
+    }
   };
 
   const closeOverlayAndResume = () => {
@@ -301,7 +433,7 @@ export default function Home() {
   }, [session, snapshot]);
 
   return (
-    <main className={`voxel-app ${screen === "playing" ? "is-playing" : "is-menu"}`}>
+    <main className={`voxel-app ${screen === "playing" ? "is-playing" : "is-menu"} ${deviceSettings.highContrast ? "high-contrast" : ""} ${combatFeedback?.kind === "hurt" ? "is-hurt" : ""}`}>
       <canvas ref={canvasRef} className="voxel-canvas" data-testid="voxel-world-canvas" aria-label="方界纪元 3D 世界" />
 
       {screen !== "playing" && (
@@ -314,6 +446,7 @@ export default function Home() {
             </a>
             <div className="menu-header-actions">
               <button onClick={toggleSound} aria-label={soundEnabled ? "关闭音乐与音效" : "开启音乐与音效"}>{soundEnabled ? "♫" : "♩"}</button>
+              <button onClick={() => setMenuModal("settings")} aria-label="设备与无障碍设置">⚙</button>
               <a href="/legacy">经典等距版 ↗</a>
             </div>
           </header>
@@ -346,12 +479,15 @@ export default function Home() {
                           <time>{new Date(world.lastPlayedAt).toLocaleDateString("zh-CN")}</time>
                         </div>
                         <button className="world-play" onClick={() => void continueWorld(world.id)}>继续</button>
+                        <button className="world-backup" onClick={() => void exportWorld(world)} aria-label={`导出 ${world.name} 备份`}>⇩</button>
                         <button className="world-delete" onClick={() => void deleteWorld(world)} aria-label={`删除 ${world.name}`}>×</button>
                       </article>
                     ))}
                   </div>
                 ) : <div className="empty-world"><span>◇</span><strong>还没有 3D 世界</strong><small>创建你的第一片大陆</small></div>}
                 <button className="gold-button" disabled={!webglAvailable || loading} onClick={() => setScreen("create")}>＋ 创建新世界</button>
+                <button className="import-world-button" onClick={() => importInputRef.current?.click()}>⇧ 导入世界备份</button>
+                <input ref={importInputRef} type="file" hidden accept=".json,.cubefall" onChange={(event) => void importWorld(event.target.files?.[0])}/>
                 <a className="legacy-button" href="/legacy">游玩经典等距版 <span>保留 V2–V5 存档</span></a>
               </div>
             </div>
@@ -369,8 +505,21 @@ export default function Home() {
             />
           )}
 
-          <footer className="menu-footer"><span>单人本地存档 · 无需账号</span><span>WASD 移动 · 鼠标视角 · Ctrl 闪避</span></footer>
+          <footer className="menu-footer"><button onClick={() => setMenuModal("about")}>隐私、许可与版本</button><span>单人本地存档 · 无需账号</span><span>键鼠 / 手柄 · 可重绑定</span></footer>
         </section>
+      )}
+
+      {screen !== "playing" && menuModal && (
+        <div className="game-overlay soft-game-overlay menu-modal-shell">
+          <div className="release-modal glass-panel">
+            <button className="overlay-close" onClick={() => setMenuModal(null)} aria-label="关闭">×</button>
+            {menuModal === "settings" ? (
+              <SettingsPanel settings={deviceSettings} quality={quality} rebinding={rebinding} onQuality={chooseQuality} onChange={updateDeviceSetting} onRebind={setRebinding} onFullscreen={() => void toggleFullscreen()} />
+            ) : (
+              <><p className="menu-kicker">EARLY ACCESS · V1.1</p><h2>关于《方界纪元》</h2><p>这是原创的本地单人方块生存游戏。世界、角色与设置保存在当前设备；不会上传账号、位置或游戏行为。删除浏览器站点数据会移除存档，请定期导出备份。</p><div className="release-notes"><span>第三方组件</span><b>Three.js 0.185.1 · React 19 · MIT 许可</b><span>兼容范围</span><b>桌面 Chromium / WebGL2</b><span>经典存档</span><b>V2–V5 原键名保持不变</b></div><a href="/PRIVACY.md" target="_blank" rel="noreferrer">查看隐私说明</a></>
+            )}
+          </div>
+        </div>
       )}
 
       {screen === "playing" && session && (
@@ -381,6 +530,7 @@ export default function Home() {
               <VitalBar label="生命" icon="♥" value={snapshot?.health ?? 20} max={20} color="#db6557" />
               <VitalBar label="饥饿" icon="◆" value={snapshot?.hunger ?? 20} max={20} color="#d9a743" />
               <VitalBar label="耐力" icon="››" value={snapshot?.stamina ?? 100} max={100} color="#5db5a9" />
+              {(snapshot?.armorDurability ?? 0) > 0 && <VitalBar label="护甲" icon="♜" value={snapshot?.armorDurability ?? 0} max={180} color="#9cb7bd" />}
               <div className="level-line"><span>等级 {snapshot?.level ?? 1}</span><b>{snapshot?.xp ?? 0} XP</b></div>
             </div>
 
@@ -406,7 +556,9 @@ export default function Home() {
               </div>
             )}
 
-            <div className="crosshair-3d" aria-hidden="true"><i/><i/></div>
+            <div className={`crosshair-3d ${combatFeedback?.kind === "hit" ? "hit" : ""}`} aria-hidden="true"><i/><i/></div>
+            {combatFeedback?.kind === "hit" && <div className="damage-number" aria-hidden="true">−{combatFeedback.value}</div>}
+            {combatFeedback?.kind === "hurt" && <div className="hurt-vignette" aria-hidden="true"/>}
             {snapshot && snapshot.miningProgress > 0 && <div className="mining-ring" style={{ "--progress": `${snapshot.miningProgress * 360}deg` } as React.CSSProperties}/>} 
 
             <div className="hotbar-3d glass-panel" aria-label="快捷栏">
@@ -418,7 +570,7 @@ export default function Home() {
                   aria-label={`选择快捷栏 ${index + 1}${slot?.id ? `：${ITEM_DEFINITIONS[slot.id].name}` : ""}`}
                 >
                   <kbd>{index + 1}</kbd>
-                  <span>{slot?.id ? ITEM_DEFINITIONS[slot.id].icon : ""}</span>
+                  <ItemGlyph id={slot?.id ?? null}/>
                   {slot?.count ? <b>{slot.count}</b> : null}
                   {slot?.durability !== undefined && slot.id && <i style={{ width: `${slot.durability / (ITEM_DEFINITIONS[slot.id].maxDurability ?? 1) * 100}%` }}/>} 
                 </button>
@@ -426,6 +578,7 @@ export default function Home() {
             </div>
             <div className="selected-item-label">{snapshot?.selectedName ?? "空手"}{snapshot?.selectedCount ? ` ×${snapshot.selectedCount}` : ""}</div>
             {snapshot && snapshot.loadingChunks > 0 && <div className="chunk-loader">生成区块 {snapshot.loadingChunks}</div>}
+            {subtitle && deviceSettings.subtitles && <div className="game-subtitle">〔 {subtitle} 〕</div>}
           </div>
 
           <div className="mobile-desktop-notice">新版 3D 世界建议使用电脑键鼠游玩<br/><a href="/legacy">前往支持触控的经典版</a></div>
@@ -471,7 +624,7 @@ export default function Home() {
                       {snapshot.inventory.map((slot, index) => (
                         <button key={index} className={`${index < 9 ? "hot-slot" : ""} ${swapSource === index ? "swap-source" : ""}`} onClick={() => selectInventorySlot(index)} aria-label={slot.id ? ITEM_DEFINITIONS[slot.id].name : `空物品格 ${index + 1}`}>
                           {index < 9 && <kbd>{index + 1}</kbd>}
-                          <span>{slot.id ? ITEM_DEFINITIONS[slot.id].icon : ""}</span>
+                          <ItemGlyph id={slot.id}/>
                           {slot.count > 0 && <b>{slot.count}</b>}
                           {slot.durability !== undefined && slot.id && <i style={{ width: `${slot.durability / (ITEM_DEFINITIONS[slot.id].maxDurability ?? 1) * 100}%` }}/>} 
                         </button>
@@ -483,7 +636,7 @@ export default function Home() {
                         <div className="inventory-grid chest-grid">
                           {snapshot.activeContainer.map((slot, index) => (
                             <button key={index} onClick={() => engineRef.current?.transferChestToInventory(index)} aria-label={slot.id ? `取出 ${ITEM_DEFINITIONS[slot.id].name}` : `空箱格 ${index + 1}`}>
-                              <span>{slot.id ? ITEM_DEFINITIONS[slot.id].icon : ""}</span>{slot.count > 0 && <b>{slot.count}</b>}
+                              <ItemGlyph id={slot.id}/>{slot.count > 0 && <b>{slot.count}</b>}
                             </button>
                           ))}
                         </div>
@@ -509,8 +662,36 @@ export default function Home() {
                   <div>{(["auto", "low", "medium", "high"] as GraphicsQuality[]).map((item) => <button key={item} className={quality === item ? "active" : ""} onClick={() => chooseQuality(item)}>{QUALITY_LABELS[item]}</button>)}</div>
                 </div>
                 <button onClick={toggleSound}>{soundEnabled ? "关闭音乐与音效" : "开启音乐与音效"}</button>
-                <button onClick={toggleReducedEffects}>{reducedEffects ? "恢复完整动态效果" : "减少屏幕震动"}</button>
+                <button onClick={toggleReducedEffects}>{deviceSettings.reducedEffects ? "恢复完整动态效果" : "减少屏幕震动"}</button>
+                <button onClick={() => setOverlay("guide")}>生存指南、图鉴与成就</button>
+                <button onClick={() => setOverlay("settings")}>完整设备与无障碍设置</button>
+                <button onClick={() => void toggleFullscreen()}>切换全屏</button>
+                <small className="runtime-diagnostics">已载入 {snapshot?.loadedChunks ?? 0} 区块 · 活跃生物 {snapshot?.activeMobs ?? 0} · {snapshot?.fps ?? 0} FPS</small>
                 <button className="danger-line" onClick={() => void leaveWorld()}>保存并返回主菜单</button>
+              </div>
+            </div>
+          )}
+
+          {overlay === "guide" && snapshot && (
+            <div className="game-overlay soft-game-overlay">
+              <div className="guide-card glass-panel">
+                <button className="overlay-close" onClick={() => setOverlay("pause")} aria-label="返回暂停菜单">×</button>
+                <p className="menu-kicker">FIELD MANUAL</p><h2>方界生存手册</h2>
+                <div className="guide-grid">
+                  <section><h3>开局路线</h3><ol><li>采集原木，制作并放置工作台。</li><li>制作石镐，下探洞穴寻找铁矿。</li><li>熔炼铁锭，准备护甲、铁剑和远行口粮。</li><li>探索三种遗迹，拼合岩心钥匙。</li></ol></section>
+                  <section><h3>生物图鉴</h3><p><b>林地野猪</b>：受惊或夜间冲撞，掉落生肉。</p><p><b>沼泽软团</b>：缓慢近身，掉落煤晶。</p><p><b>岩甲虫</b>：高地重甲生物，抗击退、伤害高。</p><p><b>霜牙兽</b>：雪峰高速猎手，昼夜都具威胁。</p></section>
+                  <section><h3>战斗提示</h3><p>轻击消耗 10 耐力；定向闪避消耗 30 耐力并提供 0.22 秒无敌。锻铁护甲降低 35% 伤害，但会逐次损耗。</p><p>手柄：左摇杆移动，右摇杆视角，A 跳跃、B 闪避、X 交互、LT 使用、RT 攻击。</p></section>
+                  <section><h3>成就 {snapshot.achievements.length}/{ACHIEVEMENTS.length}</h3><div className="achievement-list">{ACHIEVEMENTS.map(([id, name, detail]) => <div key={id} className={snapshot.achievements.includes(id) ? "unlocked" : "locked"}><i>{snapshot.achievements.includes(id) ? "◆" : "◇"}</i><span><b>{name}</b><small>{detail}</small></span></div>)}</div></section>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {overlay === "settings" && (
+            <div className="game-overlay soft-game-overlay">
+              <div className="settings-card glass-panel">
+                <button className="overlay-close" onClick={() => setOverlay("pause")} aria-label="返回暂停菜单">×</button>
+                <SettingsPanel settings={deviceSettings} quality={quality} rebinding={rebinding} onQuality={chooseQuality} onChange={updateDeviceSetting} onRebind={setRebinding} onFullscreen={() => void toggleFullscreen()} />
               </div>
             </div>
           )}
@@ -532,6 +713,10 @@ function VitalBar({ label, icon, value, max, color }: { label: string; icon: str
   return <div className="vital-bar"><span>{icon}</span><div><small>{label}</small><i><b style={{ width: `${Math.max(0, Math.min(100, value / max * 100))}%`, background: color }}/></i></div><em>{Math.round(value)}</em></div>;
 }
 
+function ItemGlyph({ id }: { id: keyof typeof ITEM_DEFINITIONS | null }) {
+  return <span className={`item-glyph ${id ? `item-${id}` : "item-empty"}`} aria-hidden="true">{id ? ITEM_DEFINITIONS[id].icon : ""}</span>;
+}
+
 function CraftPanel({ recipes, station, onCraft }: { recipes: Array<Recipe & { available: boolean }>; station: Recipe["station"]; onCraft: (id: string) => void }) {
   return (
     <div className="craft-panel-3d">
@@ -539,10 +724,43 @@ function CraftPanel({ recipes, station, onCraft }: { recipes: Array<Recipe & { a
       <div className="recipe-list-3d">
         {recipes.map((recipe) => (
           <button key={recipe.id} disabled={!recipe.available} onClick={() => onCraft(recipe.id)}>
-            <i>{recipe.icon}</i><span><strong>{recipe.name}</strong><small>{Object.entries(recipe.inputs).map(([id, count]) => `${ITEM_DEFINITIONS[id as keyof typeof ITEM_DEFINITIONS].name} ×${count}`).join(" · ")}</small></span><em>{recipe.available ? "制作" : recipe.level ? `需要等级 ${recipe.level}` : "材料不足"}</em>
+            <i><ItemGlyph id={recipe.output.id}/></i><span><strong>{recipe.name}</strong><small>{Object.entries(recipe.inputs).map(([id, count]) => `${ITEM_DEFINITIONS[id as keyof typeof ITEM_DEFINITIONS].name} ×${count}`).join(" · ")}</small></span><em>{recipe.available ? "制作" : recipe.level ? `需要等级 ${recipe.level}` : "材料不足"}</em>
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+function SettingsPanel({ settings, quality, rebinding, onQuality, onChange, onRebind, onFullscreen }: {
+  settings: DeviceSettings;
+  quality: GraphicsQuality;
+  rebinding: ControlAction | null;
+  onQuality: (quality: GraphicsQuality) => void;
+  onChange: <K extends keyof Omit<DeviceSettings, "bindings">>(key: K, value: DeviceSettings[K]) => void;
+  onRebind: (action: ControlAction | null) => void;
+  onFullscreen: () => void;
+}) {
+  return (
+    <div className="settings-panel-full">
+      <p className="menu-kicker">DEVICE & ACCESSIBILITY</p><h2>设备与无障碍</h2>
+      <div className="settings-columns">
+        <section><h3>画面与视角</h3>
+          <div className="quality-options compact">{(["auto", "low", "medium", "high"] as GraphicsQuality[]).map((item) => <button type="button" key={item} className={quality === item ? "active" : ""} onClick={() => onQuality(item)}>{QUALITY_LABELS[item]}</button>)}</div>
+          <RangeSetting label="视野范围" value={settings.fov} min={60} max={100} step={1} suffix="°" onChange={(value) => onChange("fov", value)} />
+          <RangeSetting label="鼠标灵敏度" value={settings.mouseSensitivity} min={0.3} max={1.8} step={0.1} suffix="×" onChange={(value) => onChange("mouseSensitivity", value)} />
+          <label className="toggle-line"><span><b>高对比度界面</b><small>加强文字、准星与状态条边界</small></span><input type="checkbox" checked={settings.highContrast} onChange={(event) => onChange("highContrast", event.target.checked)}/></label>
+          <label className="toggle-line"><span><b>减少动态效果</b><small>降低震动、粒子与突发闪烁</small></span><input type="checkbox" checked={settings.reducedEffects} onChange={(event) => onChange("reducedEffects", event.target.checked)}/></label>
+          <button className="fullscreen-setting" onClick={onFullscreen}>切换全屏显示</button>
+        </section>
+        <section><h3>声音与字幕</h3>
+          <RangeSetting label="总音量" value={settings.masterVolume} min={0} max={1} step={0.05} suffix="×" onChange={(value) => onChange("masterVolume", value)} />
+          <RangeSetting label="音乐" value={settings.musicVolume} min={0} max={1} step={0.05} suffix="×" onChange={(value) => onChange("musicVolume", value)} />
+          <RangeSetting label="效果音" value={settings.effectsVolume} min={0} max={1} step={0.05} suffix="×" onChange={(value) => onChange("effectsVolume", value)} />
+          <label className="toggle-line"><span><b>环境与战斗字幕</b><small>显示雷鸣、采集、命中与受伤提示</small></span><input type="checkbox" checked={settings.subtitles} onChange={(event) => onChange("subtitles", event.target.checked)}/></label>
+        </section>
+      </div>
+      <section className="binding-section"><h3>按键绑定</h3><div className="binding-grid">{(Object.keys(CONTROL_LABELS) as ControlAction[]).map((action) => <button key={action} className={rebinding === action ? "listening" : ""} onClick={() => onRebind(rebinding === action ? null : action)}><span>{CONTROL_LABELS[action]}</span><kbd>{rebinding === action ? "请按新按键…" : keyLabel(settings.bindings[action])}</kbd></button>)}</div><small>选择一项后按下新按键；按 Esc 取消。数字键 1–9 固定用于快捷栏。</small></section>
     </div>
   );
 }

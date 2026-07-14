@@ -14,6 +14,8 @@ export async function generateMetadata(): Promise<Metadata> {
     title,
     description,
     icons: { icon: "/favicon.svg", shortcut: "/favicon.svg" },
+    manifest: "/manifest.webmanifest",
+    applicationName: "方界纪元",
     openGraph: { title, description, type: "website", images: [{ url: image, width: 1536, height: 1024, alt: "方界纪元 3D 第一人称方块生存世界" }] },
     twitter: { card: "summary_large_image", title, description, images: [image] },
   };

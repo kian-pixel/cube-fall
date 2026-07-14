@@ -22,39 +22,44 @@ export type ItemDefinition = {
   tier?: 1 | 2;
   maxDurability?: number;
   food?: number;
+  heal?: number;
+  armor?: number;
 };
 
 export const ITEM_DEFINITIONS: Record<ItemId, ItemDefinition> = {
-  grass: { id: "grass", name: "草方块", icon: "🌱", maxStack: 64, block: BlockId.Grass },
-  dirt: { id: "dirt", name: "泥土", icon: "🟫", maxStack: 64, block: BlockId.Dirt },
-  stone: { id: "stone", name: "圆石", icon: "🪨", maxStack: 64, block: BlockId.Stone },
-  sand: { id: "sand", name: "沙块", icon: "🏖️", maxStack: 64, block: BlockId.Sand },
-  wood: { id: "wood", name: "原木", icon: "🪵", maxStack: 64, block: BlockId.Wood },
-  leaves: { id: "leaves", name: "树叶", icon: "🍃", maxStack: 64, block: BlockId.Leaves },
-  coal: { id: "coal", name: "煤矿", icon: "⚫", maxStack: 64, block: BlockId.CoalOre },
+  grass: { id: "grass", name: "草方块", icon: "▧", maxStack: 64, block: BlockId.Grass },
+  dirt: { id: "dirt", name: "泥土", icon: "▦", maxStack: 64, block: BlockId.Dirt },
+  stone: { id: "stone", name: "圆石", icon: "⬢", maxStack: 64, block: BlockId.Stone },
+  sand: { id: "sand", name: "沙块", icon: "▨", maxStack: 64, block: BlockId.Sand },
+  wood: { id: "wood", name: "原木", icon: "▥", maxStack: 64, block: BlockId.Wood },
+  leaves: { id: "leaves", name: "树叶", icon: "✤", maxStack: 64, block: BlockId.Leaves },
+  coal: { id: "coal", name: "煤矿", icon: "●", maxStack: 64, block: BlockId.CoalOre },
   iron_ore: { id: "iron_ore", name: "铁矿石", icon: "◈", maxStack: 64, block: BlockId.IronOre },
   plank: { id: "plank", name: "木板", icon: "▤", maxStack: 64, block: BlockId.Plank },
-  torch: { id: "torch", name: "火把", icon: "🔥", maxStack: 64, block: BlockId.Torch },
-  workbench: { id: "workbench", name: "工作台", icon: "🧰", maxStack: 64, block: BlockId.Workbench },
-  furnace: { id: "furnace", name: "熔炉", icon: "♨️", maxStack: 64, block: BlockId.Furnace },
-  chest: { id: "chest", name: "储物箱", icon: "📦", maxStack: 64, block: BlockId.Chest },
-  campfire: { id: "campfire", name: "营火", icon: "🏕️", maxStack: 64, block: BlockId.Campfire },
-  bed: { id: "bed", name: "旅行床", icon: "🛏️", maxStack: 16, block: BlockId.Bed },
-  wheat_seeds: { id: "wheat_seeds", name: "小麦种子", icon: "🌾", maxStack: 64, block: BlockId.Crop },
-  wheat: { id: "wheat", name: "小麦", icon: "🌾", maxStack: 64 },
-  bread: { id: "bread", name: "面包", icon: "🍞", maxStack: 64, food: 5 },
-  apple: { id: "apple", name: "苹果", icon: "🍎", maxStack: 64, food: 3 },
-  raw_meat: { id: "raw_meat", name: "生肉", icon: "🥩", maxStack: 64, food: 2 },
-  cooked_meat: { id: "cooked_meat", name: "烤肉", icon: "🍖", maxStack: 64, food: 6 },
-  stone_pickaxe: { id: "stone_pickaxe", name: "石镐", icon: "⛏️", maxStack: 1, tool: "pickaxe", tier: 1, maxDurability: 64 },
-  stone_sword: { id: "stone_sword", name: "石剑", icon: "⚔️", maxStack: 1, tool: "sword", tier: 1, maxDurability: 48 },
+  torch: { id: "torch", name: "火把", icon: "†", maxStack: 64, block: BlockId.Torch },
+  workbench: { id: "workbench", name: "工作台", icon: "▣", maxStack: 64, block: BlockId.Workbench },
+  furnace: { id: "furnace", name: "熔炉", icon: "◫", maxStack: 64, block: BlockId.Furnace },
+  chest: { id: "chest", name: "储物箱", icon: "▤", maxStack: 64, block: BlockId.Chest },
+  campfire: { id: "campfire", name: "营火", icon: "♨", maxStack: 64, block: BlockId.Campfire },
+  bed: { id: "bed", name: "旅行床", icon: "▰", maxStack: 16, block: BlockId.Bed },
+  wheat_seeds: { id: "wheat_seeds", name: "小麦种子", icon: "⋮", maxStack: 64, block: BlockId.Crop },
+  wheat: { id: "wheat", name: "小麦", icon: "≋", maxStack: 64 },
+  bread: { id: "bread", name: "面包", icon: "◒", maxStack: 64, food: 5 },
+  apple: { id: "apple", name: "苹果", icon: "●", maxStack: 64, food: 3 },
+  raw_meat: { id: "raw_meat", name: "生肉", icon: "◖", maxStack: 64, food: 2 },
+  cooked_meat: { id: "cooked_meat", name: "烤肉", icon: "◗", maxStack: 64, food: 6 },
+  stone_pickaxe: { id: "stone_pickaxe", name: "石镐", icon: "⌁", maxStack: 1, tool: "pickaxe", tier: 1, maxDurability: 64 },
+  stone_sword: { id: "stone_sword", name: "石剑", icon: "╱", maxStack: 1, tool: "sword", tier: 1, maxDurability: 48 },
   iron_ingot: { id: "iron_ingot", name: "铁锭", icon: "▰", maxStack: 64 },
-  iron_pickaxe: { id: "iron_pickaxe", name: "铁镐", icon: "⛏️", maxStack: 1, tool: "pickaxe", tier: 2, maxDurability: 128 },
-  iron_sword: { id: "iron_sword", name: "铁剑", icon: "🗡️", maxStack: 1, tool: "sword", tier: 2, maxDurability: 96 },
-  rune_fragment: { id: "rune_fragment", name: "岩心符文碎片", icon: "🔶", maxStack: 3 },
-  core_key: { id: "core_key", name: "岩心钥匙", icon: "🗝️", maxStack: 1 },
-  ancient_core: { id: "ancient_core", name: "远古岩心", icon: "💠", maxStack: 1 },
-  core_beacon: { id: "core_beacon", name: "岩心信标", icon: "🔆", maxStack: 1, block: BlockId.Beacon },
+  iron_pickaxe: { id: "iron_pickaxe", name: "铁镐", icon: "⌁", maxStack: 1, tool: "pickaxe", tier: 2, maxDurability: 128 },
+  iron_sword: { id: "iron_sword", name: "铁剑", icon: "╱", maxStack: 1, tool: "sword", tier: 2, maxDurability: 96 },
+  rune_fragment: { id: "rune_fragment", name: "岩心符文碎片", icon: "◆", maxStack: 3 },
+  bandage: { id: "bandage", name: "草药绷带", icon: "✚", maxStack: 16, heal: 6 },
+  travel_ration: { id: "travel_ration", name: "远行口粮", icon: "◉", maxStack: 16, food: 10, heal: 2 },
+  iron_armor: { id: "iron_armor", name: "锻铁护甲", icon: "♜", maxStack: 1, armor: 7, maxDurability: 180 },
+  core_key: { id: "core_key", name: "岩心钥匙", icon: "⚿", maxStack: 1 },
+  ancient_core: { id: "ancient_core", name: "远古岩心", icon: "✦", maxStack: 1 },
+  core_beacon: { id: "core_beacon", name: "岩心信标", icon: "✹", maxStack: 1, block: BlockId.Beacon },
 };
 
 export type Recipe = {
@@ -69,21 +74,24 @@ export type Recipe = {
 
 export const RECIPES: Recipe[] = [
   { id: "planks", name: "木板 ×4", icon: "▤", station: "hand", inputs: { wood: 1 }, output: { id: "plank", count: 4 } },
-  { id: "torch", name: "火把 ×4", icon: "🔥", station: "hand", inputs: { coal: 1, plank: 1 }, output: { id: "torch", count: 4 } },
-  { id: "workbench", name: "工作台", icon: "🧰", station: "hand", inputs: { plank: 4 }, output: { id: "workbench", count: 1 } },
-  { id: "stone_pickaxe", name: "石镐", icon: "⛏️", station: "workbench", inputs: { stone: 3, plank: 2 }, output: { id: "stone_pickaxe", count: 1 } },
-  { id: "stone_sword", name: "石剑", icon: "⚔️", station: "workbench", inputs: { stone: 2, plank: 1 }, output: { id: "stone_sword", count: 1 } },
-  { id: "furnace", name: "熔炉", icon: "♨️", station: "workbench", inputs: { stone: 8 }, output: { id: "furnace", count: 1 } },
-  { id: "chest", name: "储物箱", icon: "📦", station: "workbench", inputs: { plank: 8 }, output: { id: "chest", count: 1 } },
-  { id: "campfire", name: "营火", icon: "🏕️", station: "workbench", inputs: { stone: 3, plank: 3, coal: 1 }, output: { id: "campfire", count: 1 } },
-  { id: "bed", name: "旅行床", icon: "🛏️", station: "workbench", inputs: { plank: 3, leaves: 3 }, output: { id: "bed", count: 1 } },
+  { id: "torch", name: "火把 ×4", icon: "†", station: "hand", inputs: { coal: 1, plank: 1 }, output: { id: "torch", count: 4 } },
+  { id: "workbench", name: "工作台", icon: "▣", station: "hand", inputs: { plank: 4 }, output: { id: "workbench", count: 1 } },
+  { id: "bandage", name: "草药绷带 ×2", icon: "✚", station: "hand", inputs: { leaves: 2, wheat: 1 }, output: { id: "bandage", count: 2 } },
+  { id: "stone_pickaxe", name: "石镐", icon: "⌁", station: "workbench", inputs: { stone: 3, plank: 2 }, output: { id: "stone_pickaxe", count: 1 } },
+  { id: "stone_sword", name: "石剑", icon: "╱", station: "workbench", inputs: { stone: 2, plank: 1 }, output: { id: "stone_sword", count: 1 } },
+  { id: "furnace", name: "熔炉", icon: "◫", station: "workbench", inputs: { stone: 8 }, output: { id: "furnace", count: 1 } },
+  { id: "chest", name: "储物箱", icon: "▤", station: "workbench", inputs: { plank: 8 }, output: { id: "chest", count: 1 } },
+  { id: "campfire", name: "营火", icon: "♨", station: "workbench", inputs: { stone: 3, plank: 3, coal: 1 }, output: { id: "campfire", count: 1 } },
+  { id: "bed", name: "旅行床", icon: "▰", station: "workbench", inputs: { plank: 3, leaves: 3 }, output: { id: "bed", count: 1 } },
   { id: "iron_ingot", name: "熔炼铁锭", icon: "▰", station: "furnace", inputs: { iron_ore: 1, coal: 1 }, output: { id: "iron_ingot", count: 1 } },
-  { id: "iron_pickaxe", name: "铁镐", icon: "⛏️", station: "workbench", inputs: { iron_ingot: 3, plank: 2 }, output: { id: "iron_pickaxe", count: 1 }, level: 2 },
-  { id: "iron_sword", name: "铁剑", icon: "🗡️", station: "workbench", inputs: { iron_ingot: 2, plank: 1 }, output: { id: "iron_sword", count: 1 }, level: 2 },
-  { id: "cooked_meat", name: "烤肉", icon: "🍖", station: "campfire", inputs: { raw_meat: 1 }, output: { id: "cooked_meat", count: 1 } },
-  { id: "bread", name: "面包", icon: "🍞", station: "workbench", inputs: { wheat: 3 }, output: { id: "bread", count: 1 } },
-  { id: "core_key", name: "岩心钥匙", icon: "🗝️", station: "workbench", inputs: { rune_fragment: 3, iron_ingot: 4 }, output: { id: "core_key", count: 1 }, level: 2 },
-  { id: "core_beacon", name: "岩心信标", icon: "🔆", station: "workbench", inputs: { ancient_core: 1, iron_ingot: 8, stone: 16 }, output: { id: "core_beacon", count: 1 }, level: 3 },
+  { id: "iron_pickaxe", name: "铁镐", icon: "⌁", station: "workbench", inputs: { iron_ingot: 3, plank: 2 }, output: { id: "iron_pickaxe", count: 1 }, level: 2 },
+  { id: "iron_sword", name: "铁剑", icon: "╱", station: "workbench", inputs: { iron_ingot: 2, plank: 1 }, output: { id: "iron_sword", count: 1 }, level: 2 },
+  { id: "iron_armor", name: "锻铁护甲", icon: "♜", station: "workbench", inputs: { iron_ingot: 8, leaves: 2 }, output: { id: "iron_armor", count: 1 }, level: 2 },
+  { id: "cooked_meat", name: "烤肉", icon: "◗", station: "campfire", inputs: { raw_meat: 1 }, output: { id: "cooked_meat", count: 1 } },
+  { id: "bread", name: "面包", icon: "◒", station: "workbench", inputs: { wheat: 3 }, output: { id: "bread", count: 1 } },
+  { id: "travel_ration", name: "远行口粮", icon: "◉", station: "campfire", inputs: { bread: 1, cooked_meat: 1 }, output: { id: "travel_ration", count: 1 }, level: 2 },
+  { id: "core_key", name: "岩心钥匙", icon: "⚿", station: "workbench", inputs: { rune_fragment: 3, iron_ingot: 4 }, output: { id: "core_key", count: 1 }, level: 2 },
+  { id: "core_beacon", name: "岩心信标", icon: "✹", station: "workbench", inputs: { ancient_core: 1, iron_ingot: 8, stone: 16 }, output: { id: "core_beacon", count: 1 }, level: 3 },
 ];
 
 export const BLOCK_TO_ITEM: Partial<Record<BlockId, ItemId>> = {
@@ -291,14 +299,14 @@ export function createPlayer(settings: WorldSettings, spawn: Vec3 = { x: 0.5, y:
     inventory: createInventory(), selectedSlot: 0, elapsed: settings.dayLengthMinutes * 60 * 0.28,
     weather: "clear", quest: { step: settings.structures ? "gather_wood" : "sandbox", ruinsFound: [], fragments: 0 },
     boss: createBossState(settings.difficulty), mined: 0, placed: 0, kills: 0, discoveredChunks: [],
-    containers: {}, cropTimes: {},
+    containers: {}, cropTimes: {}, armorDurability: 0, achievements: [], tutorialStep: 0,
   };
 }
 
 export function applyDeathPenalty(player: PlayerSnapshot) {
   const protectedItems = new Set<ItemId>([
     "stone_pickaxe", "stone_sword", "iron_pickaxe", "iron_sword", "rune_fragment",
-    "core_key", "ancient_core", "core_beacon",
+    "iron_armor", "core_key", "ancient_core", "core_beacon",
   ]);
   const inventory = player.inventory.map((slot) => {
     if (!slot.id || protectedItems.has(slot.id) || slot.count <= 1) return { ...slot };

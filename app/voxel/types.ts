@@ -1,7 +1,7 @@
 export const CHUNK_SIZE = 16;
 export const WORLD_HEIGHT = 64;
 export const SAVE_DB_NAME = "cubefall-3d-v1";
-export const SAVE_SCHEMA_VERSION = 1;
+export const SAVE_SCHEMA_VERSION = 2;
 
 export const BlockId = {
   Air: 0,
@@ -34,7 +34,7 @@ export type Difficulty = "peaceful" | "normal" | "hard";
 export type TerrainPreset = "balanced" | "islands" | "highlands";
 export type GraphicsQuality = "auto" | "low" | "medium" | "high";
 export type WeatherKind = "clear" | "rain" | "storm" | "snow";
-export type MobKind = "slime" | "boar" | "shardling" | "boss";
+export type MobKind = "slime" | "boar" | "stonebeetle" | "frostfang" | "shardling" | "boss";
 
 export type WorldSettings = {
   name: string;
@@ -68,7 +68,8 @@ export type ItemId =
   | "campfire" | "bed" | "wheat_seeds" | "wheat" | "bread" | "apple"
   | "raw_meat" | "cooked_meat" | "stone_pickaxe" | "stone_sword"
   | "iron_ingot" | "iron_pickaxe" | "iron_sword" | "rune_fragment"
-  | "core_key" | "ancient_core" | "core_beacon";
+  | "bandage" | "travel_ration" | "iron_armor" | "core_key" | "ancient_core"
+  | "core_beacon";
 
 export type InventorySlot = {
   id: ItemId | null;
@@ -118,10 +119,13 @@ export type PlayerSnapshot = {
   discoveredChunks: string[];
   containers: Record<string, InventorySlot[]>;
   cropTimes: Record<string, number>;
+  armorDurability: number;
+  achievements: string[];
+  tutorialStep: number;
 };
 
 export type WorldManifest = {
-  version: 1;
+  version: 1 | 2;
   id: string;
   name: string;
   seed: number;
@@ -131,6 +135,56 @@ export type WorldManifest = {
 };
 
 export type WorldSession = {
+  manifest: WorldManifest;
+  player: PlayerSnapshot;
+  patches: ChunkPatch[];
+};
+
+export type ControlAction = "forward" | "backward" | "left" | "right" | "jump" | "sprint" | "dodge" | "interact" | "craft" | "inventory";
+
+export type ControlBindings = Record<ControlAction, string>;
+
+export type DeviceSettings = {
+  fov: number;
+  mouseSensitivity: number;
+  masterVolume: number;
+  musicVolume: number;
+  effectsVolume: number;
+  subtitles: boolean;
+  highContrast: boolean;
+  reducedEffects: boolean;
+  bindings: ControlBindings;
+};
+
+export const DEFAULT_CONTROL_BINDINGS: ControlBindings = {
+  forward: "KeyW",
+  backward: "KeyS",
+  left: "KeyA",
+  right: "KeyD",
+  jump: "Space",
+  sprint: "ShiftLeft",
+  dodge: "ControlLeft",
+  interact: "KeyE",
+  craft: "KeyC",
+  inventory: "KeyI",
+};
+
+export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = {
+  fov: 75,
+  mouseSensitivity: 0.9,
+  masterVolume: 0.8,
+  musicVolume: 0.35,
+  effectsVolume: 0.8,
+  subtitles: true,
+  highContrast: false,
+  reducedEffects: false,
+  bindings: { ...DEFAULT_CONTROL_BINDINGS },
+};
+
+export type WorldBackup = {
+  format: "cubefall-world-backup";
+  version: 2;
+  exportedAt: number;
   manifest: WorldManifest;
   player: PlayerSnapshot;
   patches: ChunkPatch[];
@@ -176,6 +230,8 @@ export interface WorldRepository {
   loadWorld(id: string): Promise<WorldSession | null>;
   saveWorld(manifest: WorldManifest, player: PlayerSnapshot, patches: ChunkPatch[]): Promise<void>;
   deleteWorld(id: string): Promise<void>;
+  exportWorld(id: string): Promise<WorldBackup>;
+  importWorld(input: unknown): Promise<WorldSession>;
 }
 
 export type UiSnapshot = PlayerSnapshot & {
@@ -190,6 +246,8 @@ export type UiSnapshot = PlayerSnapshot & {
   quality: Exclude<GraphicsQuality, "auto">;
   activeContainerKey?: string;
   activeContainer?: InventorySlot[];
+  loadedChunks: number;
+  activeMobs: number;
 };
 
 export const DEFAULT_WORLD_SETTINGS: WorldSettings = {

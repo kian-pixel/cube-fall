@@ -13,6 +13,7 @@ export type StructureSite = {
   x: number;
   z: number;
   radius: number;
+  variant?: "watchtower" | "grove" | "quarry";
 };
 
 function fract(value: number) {
@@ -77,6 +78,7 @@ export function getStructureSites(settings: WorldSettings): StructureSite[] {
       x: Math.round(Math.cos(angle) * radius),
       z: Math.round(Math.sin(angle) * radius),
       radius: 6,
+      variant: (["watchtower", "grove", "quarry"] as const)[index],
     };
   });
   const templeAngle = seedAngle + Math.PI * 0.72;
@@ -190,9 +192,28 @@ function addRuin(blocks: Uint8Array, cx: number, cz: number, site: StructureSite
       for (let y = ground + 1; y <= ground + 5; y++) setWorldBlock(blocks, cx, cz, wx, y, wz, BlockId.Air);
     }
   }
-  for (const [dx, dz] of [[-4, -4], [4, -4], [-4, 4], [4, 4]] as const) {
-    const pillarHeight = 2 + Math.floor(hash2(site.x + dx, site.z + dz, settings.seed) * 4);
+  const pillars = site.variant === "watchtower"
+    ? [[-3, -3], [3, -3], [-3, 3], [3, 3]] as const
+    : [[-4, -4], [4, -4], [-4, 4], [4, 4]] as const;
+  for (const [dx, dz] of pillars) {
+    const pillarHeight = site.variant === "watchtower" ? 6 : 2 + Math.floor(hash2(site.x + dx, site.z + dz, settings.seed) * 4);
     for (let y = 1; y <= pillarHeight; y++) setWorldBlock(blocks, cx, cz, site.x + dx, ground + y, site.z + dz, BlockId.Stone);
+  }
+  if (site.variant === "watchtower") {
+    for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) {
+      if (Math.abs(dx) === 3 || Math.abs(dz) === 3) setWorldBlock(blocks, cx, cz, site.x + dx, ground + 6, site.z + dz, BlockId.Plank);
+    }
+  } else if (site.variant === "grove") {
+    for (const [dx, dz] of [[-3, 0], [3, 0], [0, -3], [0, 3]] as const) {
+      for (let y = 1; y <= 3; y++) setWorldBlock(blocks, cx, cz, site.x + dx, ground + y, site.z + dz, BlockId.Wood);
+      setWorldBlock(blocks, cx, cz, site.x + dx, ground + 4, site.z + dz, BlockId.Leaves);
+    }
+  } else if (site.variant === "quarry") {
+    for (let depth = 1; depth <= 3; depth++) {
+      for (let dx = -3 + depth; dx <= 3 - depth; dx++) for (let dz = -3 + depth; dz <= 3 - depth; dz++) {
+        setWorldBlock(blocks, cx, cz, site.x + dx, ground - depth, site.z + dz, BlockId.Air);
+      }
+    }
   }
   setWorldBlock(blocks, cx, cz, site.x, ground + 1, site.z, BlockId.Chest);
   setWorldBlock(blocks, cx, cz, site.x + 2, ground + 1, site.z - 2, BlockId.Torch);

@@ -36,6 +36,7 @@ import {
   type GameCommand,
   type GameEvent,
   type GraphicsQuality,
+  type DeviceSettings,
   type InventorySlot,
   type ItemId,
   type PlayerInputFrame,
@@ -44,6 +45,7 @@ import {
   type UiSnapshot,
   type Vec3,
   type WorldManifest,
+  type MobKind,
 } from "./types";
 
 type ChunkRuntime = {
@@ -57,7 +59,7 @@ type ChunkRuntime = {
 
 type MobRuntime = {
   id: string;
-  kind: "slime" | "boar" | "shardling" | "boss";
+  kind: MobKind;
   health: number;
   maxHealth: number;
   position: THREE.Vector3;
@@ -67,6 +69,13 @@ type MobRuntime = {
   telegraph: number;
   attackKind: number;
   indicator?: THREE.Mesh;
+};
+
+type EffectBurst = {
+  points: THREE.Points;
+  velocity: Float32Array;
+  life: number;
+  total: number;
 };
 
 type WorkerResponse = {
@@ -87,10 +96,13 @@ export type VoxelEngineOptions = {
   patches: ChunkPatch[];
   quality: GraphicsQuality;
   reducedEffects: boolean;
+  deviceSettings: DeviceSettings;
   onSnapshot: (snapshot: UiSnapshot) => void;
   onToast: (message: string) => void;
   onPanel: (panel: GamePanel, station?: Recipe["station"]) => void;
   onSaveRequested: () => void;
+  onCombatFeedback: (kind: "hit" | "hurt", value: number) => void;
+  onSubtitle: (message: string) => void;
 };
 
 const QUALITY_CONFIG = {
@@ -178,6 +190,7 @@ function clonePlayer(player: PlayerSnapshot): PlayerSnapshot {
     inventory: player.inventory.map((slot) => ({ ...slot })),
     quest: { ...player.quest, ruinsFound: [...player.quest.ruinsFound] },
     boss: { ...player.boss }, discoveredChunks: [...player.discoveredChunks],
+    achievements: [...(player.achievements ?? [])],
     containers: Object.fromEntries(Object.entries(player.containers ?? {}).map(([key, slots]) => [key, slots.map((slot) => ({ ...slot }))])),
     cropTimes: { ...(player.cropTimes ?? {}) },
   };
@@ -211,6 +224,7 @@ export class VoxelGameEngine implements SimulationTransport {
   private toolView = new THREE.Group();
   private mobsRoot = new THREE.Group();
   private mobs = new Map<string, MobRuntime>();
+  private effects: EffectBurst[] = [];
   private bossSerial = 0;
   private mobSerial = 0;
   private keys = new Set<string>();
@@ -235,6 +249,9 @@ export class VoxelGameEngine implements SimulationTransport {
   private staminaDelay = 0;
   private attackCooldown = 0;
   private swing = 0;
+  private cameraShake = 0;
+  private footstepAccumulator = 0;
+  private thunderAccumulator = 0;
   private miningTarget = "";
   private miningProgress = 0;
   private currentStation: Recipe["station"] = "hand";
@@ -250,14 +267,20 @@ export class VoxelGameEngine implements SimulationTransport {
   private onToast: VoxelEngineOptions["onToast"];
   private onPanel: VoxelEngineOptions["onPanel"];
   private onSaveRequested: VoxelEngineOptions["onSaveRequested"];
+  private onCombatFeedback: VoxelEngineOptions["onCombatFeedback"];
+  private onSubtitle: VoxelEngineOptions["onSubtitle"];
   private resizeObserver: ResizeObserver;
   private audio: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private effectsGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
   private musicOsc: OscillatorNode | null = null;
   private soundEnabled = true;
+  private deviceSettings: DeviceSettings;
   private spawnPlaced = false;
   private activeChestKey: string | null = null;
   private qaInputActive = false;
+  private gamepadButtons = new Set<number>();
 
   constructor(options: VoxelEngineOptions) {
     this.canvas = options.canvas;
@@ -267,10 +290,13 @@ export class VoxelGameEngine implements SimulationTransport {
     this.requestedQuality = options.quality;
     this.quality = options.quality === "auto" ? "medium" : options.quality;
     this.reducedEffects = options.reducedEffects;
+    this.deviceSettings = structuredClone(options.deviceSettings);
     this.onSnapshot = options.onSnapshot;
     this.onToast = options.onToast;
     this.onPanel = options.onPanel;
     this.onSaveRequested = options.onSaveRequested;
+    this.onCombatFeedback = options.onCombatFeedback;
+    this.onSubtitle = options.onSubtitle;
     for (const patch of options.patches) this.patchMaps.set(patch.key, new Map(patch.edits));
 
     const atlas = makeAtlasTexture();
@@ -284,7 +310,9 @@ export class VoxelGameEngine implements SimulationTransport {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setAnimationLoop(null);
     this.controls = new PointerLockControls(this.camera, this.canvas);
-    this.controls.pointerSpeed = 0.9;
+    this.controls.pointerSpeed = this.deviceSettings.mouseSensitivity;
+    this.camera.fov = this.deviceSettings.fov;
+    this.camera.updateProjectionMatrix();
 
     this.scene.background = new THREE.Color("#77a9bd");
     this.scene.fog = new THREE.Fog("#77a9bd", 45, QUALITY_CONFIG[this.quality].radius * CHUNK_SIZE * 1.15);
@@ -398,20 +426,64 @@ export class VoxelGameEngine implements SimulationTransport {
 
   private handleContextMenu = (event: MouseEvent) => event.preventDefault();
 
+  private actionDown(action: keyof DeviceSettings["bindings"]) {
+    const code = this.deviceSettings.bindings[action];
+    if (this.keys.has(code)) return true;
+    if (action === "forward") return this.keys.has("ArrowUp");
+    if (action === "backward") return this.keys.has("ArrowDown");
+    if (action === "left") return this.keys.has("ArrowLeft");
+    if (action === "right") return this.keys.has("ArrowRight");
+    return false;
+  }
+
   private handleKeyDown = (event: KeyboardEvent) => {
     const code = event.code;
     if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(code)) event.preventDefault();
-    if (event.repeat && ["KeyE", "KeyC", "KeyI", "ControlLeft", "ControlRight"].includes(code)) return;
+    if (event.repeat && [this.deviceSettings.bindings.interact, this.deviceSettings.bindings.craft, this.deviceSettings.bindings.inventory, this.deviceSettings.bindings.dodge].includes(code)) return;
     this.keys.add(code);
     if (/^Digit[1-9]$/.test(code)) this.selectHotbar(Number(code.slice(5)) - 1);
-    if (code === "KeyI") this.openPanel("inventory");
-    if (code === "KeyC") this.openPanel("craft", "hand");
-    if (code === "KeyE") this.interact();
-    if (code === "ControlLeft" || code === "ControlRight") this.tryDodge();
+    if (code === this.deviceSettings.bindings.inventory) this.openPanel("inventory");
+    if (code === this.deviceSettings.bindings.craft) this.openPanel("craft", "hand");
+    if (code === this.deviceSettings.bindings.interact) this.interact();
+    if (code === this.deviceSettings.bindings.dodge) this.tryDodge();
     if (code === "F5") this.onSaveRequested();
   };
 
   private handleKeyUp = (event: KeyboardEvent) => this.keys.delete(event.code);
+
+  private pollGamepad(dt: number) {
+    const pad = typeof navigator !== "undefined" && navigator.getGamepads ? navigator.getGamepads()[0] : null;
+    if (!pad) {
+      this.gamepadButtons.clear();
+      return null;
+    }
+    const deadzone = (value = 0) => Math.abs(value) < 0.16 ? 0 : value;
+    const moveX = deadzone(pad.axes[0]);
+    const moveY = deadzone(pad.axes[1]);
+    const lookX = deadzone(pad.axes[2]);
+    const lookY = deadzone(pad.axes[3]);
+    if (lookX || lookY) {
+      this.camera.rotation.order = "YXZ";
+      this.camera.rotation.y -= lookX * dt * 2.2 * this.deviceSettings.mouseSensitivity;
+      this.camera.rotation.x = THREE.MathUtils.clamp(this.camera.rotation.x - lookY * dt * 1.8 * this.deviceSettings.mouseSensitivity, -Math.PI * 0.48, Math.PI * 0.48);
+    }
+    const pressed = new Set<number>();
+    pad.buttons.forEach((button, index) => { if (button.pressed || button.value > 0.55) pressed.add(index); });
+    const justPressed = (index: number) => pressed.has(index) && !this.gamepadButtons.has(index);
+    if (justPressed(1)) this.tryDodge();
+    if (justPressed(2)) this.interact();
+    if (justPressed(3)) this.openPanel("inventory");
+    if (justPressed(7)) {
+      this.leftDown = !this.tryAttack();
+    } else if (!pressed.has(7) && this.gamepadButtons.has(7)) {
+      this.leftDown = false;
+      this.miningTarget = "";
+      this.miningProgress = 0;
+    }
+    if (justPressed(6)) this.useSelected();
+    this.gamepadButtons = pressed;
+    return { moveX, moveY, jump: pressed.has(0), sprint: pressed.has(10) };
+  }
 
   private handleLock = () => {
     this.paused = false;
@@ -497,12 +569,14 @@ export class VoxelGameEngine implements SimulationTransport {
     forward.normalize();
     const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
     const input = new THREE.Vector3();
-    if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) input.add(forward);
-    if (this.keys.has("KeyS") || this.keys.has("ArrowDown")) input.sub(forward);
-    if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) input.add(right);
-    if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) input.sub(right);
+    if (this.actionDown("forward")) input.add(forward);
+    if (this.actionDown("backward")) input.sub(forward);
+    if (this.actionDown("right")) input.add(right);
+    if (this.actionDown("left")) input.sub(right);
+    const gamepad = this.pollGamepad(dt);
+    if (gamepad) input.addScaledVector(right, gamepad.moveX).addScaledVector(forward, -gamepad.moveY);
     if (input.lengthSq() > 0) input.normalize();
-    const sprinting = (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight")) && input.lengthSq() > 0 && this.player.stamina > 0 && !inWater;
+    const sprinting = (this.actionDown("sprint") || Boolean(gamepad?.sprint)) && input.lengthSq() > 0 && this.player.stamina > 0 && !inWater;
     if (sprinting) {
       this.player.stamina = Math.max(0, this.player.stamina - 10 * dt);
       this.staminaDelay = 0.75;
@@ -515,10 +589,10 @@ export class VoxelGameEngine implements SimulationTransport {
       velocity.z += (input.z * speed - velocity.z) * Math.min(1, dt * 13);
     }
     if (inWater) {
-      velocity.y += ((this.keys.has("Space") ? 4.2 : -0.5) - velocity.y) * Math.min(1, dt * 4);
+      velocity.y += ((this.actionDown("jump") || gamepad?.jump ? 4.2 : -0.5) - velocity.y) * Math.min(1, dt * 4);
     } else {
       velocity.y -= 20 * dt;
-      if (this.grounded && this.keys.has("Space")) {
+      if (this.grounded && (this.actionDown("jump") || Boolean(gamepad?.jump))) {
         velocity.y = 7.1;
         this.grounded = false;
         this.tone(260, 0.045, 0.025);
@@ -535,10 +609,23 @@ export class VoxelGameEngine implements SimulationTransport {
       const damage = Math.max(1, Math.floor((-this.previousVerticalVelocity - 8) * 0.65));
       this.damagePlayer(damage);
     }
+    if (!wasGrounded && this.grounded) {
+      this.tone(92, 0.045, 0.025);
+      this.caption("脚步落地");
+    }
     if (!this.grounded && position.y < 1) this.damagePlayer(20);
     if (this.staminaDelay <= 0 && !sprinting && this.dashTime <= 0) this.player.stamina = Math.min(100, this.player.stamina + 20 * dt);
     const discovered = chunkKey(floorDiv(position.x, CHUNK_SIZE), floorDiv(position.z, CHUNK_SIZE));
-    if (!this.player.discoveredChunks.includes(discovered)) this.player.discoveredChunks.push(discovered);
+    if (!this.player.discoveredChunks.includes(discovered)) {
+      this.player.discoveredChunks.push(discovered);
+      if (this.player.discoveredChunks.length >= 12) this.unlockAchievement("pathfinder", "远行者");
+    }
+    const moving = Math.hypot(velocity.x, velocity.z) > 0.8 && this.grounded;
+    this.footstepAccumulator = moving ? this.footstepAccumulator + dt : 0;
+    if (this.footstepAccumulator >= (sprinting ? 0.32 : 0.46)) {
+      this.footstepAccumulator = 0;
+      this.tone(this.getBlock(Math.floor(position.x), Math.floor(position.y - 0.1), Math.floor(position.z)) === BlockId.Stone ? 105 : 145, 0.035, 0.012);
+    }
     this.camera.position.set(position.x, position.y + EYE_HEIGHT, position.z);
     this.sun.position.set(position.x + 36, position.y + 54, position.z + 22);
     this.sun.target.position.set(position.x, position.y, position.z);
@@ -608,6 +695,13 @@ export class VoxelGameEngine implements SimulationTransport {
       this.toast(this.player.weather === "clear" ? "云层散去，天空转晴" : this.player.weather === "storm" ? "雷暴正在逼近" : this.player.weather === "snow" ? "雪幕落向群峰" : "细雨开始落下");
     }
     this.rain.visible = this.player.weather !== "clear";
+    this.thunderAccumulator = this.player.weather === "storm" ? this.thunderAccumulator + dt : 0;
+    if (this.thunderAccumulator >= 13) {
+      this.thunderAccumulator = 0;
+      this.tone(46, 0.55, 0.06);
+      this.caption("远处雷鸣");
+      if (!this.reducedEffects) this.cameraShake = Math.max(this.cameraShake, 0.12);
+    }
     if (this.musicOsc) this.musicOsc.frequency.setTargetAtTime(daylight < 0.25 ? 98 : 146, this.audio!.currentTime, 1.5);
   }
 
@@ -618,6 +712,28 @@ export class VoxelGameEngine implements SimulationTransport {
     this.toolView.rotation.z = swingAmount * 0.32;
     const bob = this.controls.isLocked && this.grounded ? Math.sin(this.player.elapsed * 9) * Math.min(0.018, Math.hypot(this.player.velocity.x, this.player.velocity.z) * 0.003) : 0;
     this.toolView.position.y = bob;
+    this.cameraShake = Math.max(0, this.cameraShake - dt * 2.8);
+    this.camera.rotation.z += ((this.cameraShake > 0 && !this.reducedEffects ? Math.sin(this.player.elapsed * 72) * this.cameraShake * 0.035 : 0) - this.camera.rotation.z) * Math.min(1, dt * 18);
+    for (let burstIndex = this.effects.length - 1; burstIndex >= 0; burstIndex--) {
+      const burst = this.effects[burstIndex];
+      burst.life -= dt;
+      const attribute = burst.points.geometry.getAttribute("position") as THREE.BufferAttribute;
+      const positions = attribute.array as Float32Array;
+      for (let index = 0; index < positions.length; index += 3) {
+        burst.velocity[index + 1] -= 8.5 * dt;
+        positions[index] += burst.velocity[index] * dt;
+        positions[index + 1] += burst.velocity[index + 1] * dt;
+        positions[index + 2] += burst.velocity[index + 2] * dt;
+      }
+      attribute.needsUpdate = true;
+      (burst.points.material as THREE.PointsMaterial).opacity = Math.max(0, burst.life / burst.total);
+      if (burst.life <= 0) {
+        this.scene.remove(burst.points);
+        burst.points.geometry.dispose();
+        (burst.points.material as THREE.Material).dispose();
+        this.effects.splice(burstIndex, 1);
+      }
+    }
     if (this.rain.visible) {
       for (let index = 0; index < this.rainPositions.length; index += 3) {
         this.rainPositions[index + 1] -= dt * (this.player.weather === "snow" ? 3 : 19);
@@ -880,7 +996,9 @@ export class VoxelGameEngine implements SimulationTransport {
     if (block === BlockId.Wood) this.progress("wood_gathered");
     if (block === BlockId.IronOre) this.progress("iron_mined");
     this.swing = 1;
+    this.spawnBurst(new THREE.Vector3(position.x + 0.5, position.y + 0.5, position.z + 0.5), block === BlockId.Leaves || block === BlockId.Grass ? "#78ad4c" : block === BlockId.Wood ? "#a36c3e" : "#9a9b91", 11);
     this.tone(block === BlockId.Stone || block === BlockId.IronOre ? 95 : 165, 0.055, 0.04);
+    this.caption(block === BlockId.Wood ? "木屑迸裂" : "方块碎裂");
     this.emit({ type: "inventory_changed", inventory: this.player.inventory.map((slot) => ({ ...slot })) });
   }
 
@@ -889,11 +1007,30 @@ export class VoxelGameEngine implements SimulationTransport {
     if (!slot?.id) return;
     const definition = ITEM_DEFINITIONS[slot.id];
     if (definition.food) {
-      if (this.player.hunger >= 20) return this.toast("现在还不饿");
+      if (this.player.hunger >= 20 && (!definition.heal || this.player.health >= 20)) return this.toast("现在还不需要补给");
       this.player.hunger = Math.min(20, this.player.hunger + definition.food);
+      if (definition.heal) this.player.health = Math.min(20, this.player.health + definition.heal);
       this.player.inventory = consumeSelected(this.player.inventory, this.player.selectedSlot).inventory;
       this.swing = 1;
       this.tone(330, 0.08, 0.035);
+      this.caption("补给恢复体力");
+      return;
+    }
+    if (definition.heal) {
+      if (this.player.health >= 20) return this.toast("伤势已经恢复");
+      this.player.health = Math.min(20, this.player.health + definition.heal);
+      this.player.inventory = consumeSelected(this.player.inventory, this.player.selectedSlot).inventory;
+      this.swing = 1;
+      this.tone(410, 0.1, 0.03);
+      this.caption("绷带收紧，伤势缓解");
+      return;
+    }
+    if (definition.armor) {
+      if (this.player.armorDurability > 0) return this.toast("你已经穿着锻铁护甲");
+      this.player.armorDurability = definition.maxDurability ?? 180;
+      this.player.inventory = consumeSelected(this.player.inventory, this.player.selectedSlot).inventory;
+      this.unlockAchievement("armored", "披甲而行");
+      this.toast("已装备锻铁护甲 · 伤害降低 35%");
       return;
     }
     if (definition.block === undefined) return;
@@ -910,6 +1047,7 @@ export class VoxelGameEngine implements SimulationTransport {
     if (definition.block === BlockId.Crop) this.player.cropTimes[`${position.x},${position.y},${position.z}`] = this.player.elapsed;
     if (definition.block === BlockId.Beacon) {
       this.progress("beacon_placed");
+      this.unlockAchievement("worldheart", "点亮世界之心");
       this.toast("岩心信标点亮了这片土地");
     }
     this.swing = 1;
@@ -994,10 +1132,10 @@ export class VoxelGameEngine implements SimulationTransport {
     forward.normalize();
     const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
     const direction = new THREE.Vector3();
-    if (this.keys.has("KeyW")) direction.add(forward);
-    if (this.keys.has("KeyS")) direction.sub(forward);
-    if (this.keys.has("KeyD")) direction.add(right);
-    if (this.keys.has("KeyA")) direction.sub(right);
+    if (this.actionDown("forward")) direction.add(forward);
+    if (this.actionDown("backward")) direction.sub(forward);
+    if (this.actionDown("right")) direction.add(right);
+    if (this.actionDown("left")) direction.sub(right);
     if (direction.lengthSq() < 0.01) direction.copy(forward);
     direction.normalize();
     this.player.velocity.x = direction.x * 12;
@@ -1029,6 +1167,11 @@ export class VoxelGameEngine implements SimulationTransport {
     mob.hostile = true;
     const damage = attackDamage(this.player.inventory[this.player.selectedSlot]);
     mob.health -= damage;
+    const away = mob.position.clone().sub(new THREE.Vector3(this.player.position.x, mob.position.y, this.player.position.z)).normalize();
+    mob.position.addScaledVector(away, mob.kind === "boss" || mob.kind === "stonebeetle" ? 0.12 : 0.48);
+    this.spawnBurst(hit.point, mob.kind === "frostfang" ? "#b9e8ee" : "#f0a05b", 9);
+    this.onCombatFeedback("hit", damage);
+    this.cameraShake = Math.max(this.cameraShake, 0.08);
     const selected = this.player.inventory[this.player.selectedSlot];
     if (selected?.id && ITEM_DEFINITIONS[selected.id].tool) this.player.inventory = damageSelectedTool(this.player.inventory, this.player.selectedSlot).inventory;
     mob.group.traverse((child) => {
@@ -1038,6 +1181,7 @@ export class VoxelGameEngine implements SimulationTransport {
       if (child instanceof THREE.Mesh && child.material instanceof THREE.MeshStandardMaterial) child.material.emissive.set("#000000");
     }), 90);
     this.tone(115, 0.07, 0.055);
+    this.caption(`命中，造成 ${damage} 点伤害`);
     if (mob.kind === "boss") {
       this.player.boss.health = Math.max(0, mob.health);
       this.player.boss.phase = bossPhase(mob.health, mob.maxHealth);
@@ -1050,7 +1194,7 @@ export class VoxelGameEngine implements SimulationTransport {
   private createMobModel(kind: MobRuntime["kind"]) {
     const group = new THREE.Group();
     const material = new THREE.MeshStandardMaterial({
-      color: kind === "slime" ? "#67ad63" : kind === "boar" ? "#8b5d45" : kind === "shardling" ? "#b66b45" : "#665d57",
+      color: kind === "slime" ? "#67ad63" : kind === "boar" ? "#8b5d45" : kind === "stonebeetle" ? "#68716d" : kind === "frostfang" ? "#a7c3c7" : kind === "shardling" ? "#b66b45" : "#665d57",
       roughness: kind === "boss" ? 0.55 : 0.82,
       metalness: kind === "boss" ? 0.18 : 0,
     });
@@ -1068,6 +1212,25 @@ export class VoxelGameEngine implements SimulationTransport {
       const body = new THREE.Mesh(new THREE.OctahedronGeometry(0.58, 0), material);
       body.position.y = 0.62;
       group.add(body);
+    } else if (kind === "stonebeetle") {
+      const shell = new THREE.Mesh(new THREE.BoxGeometry(1.28, 0.55, 1.05), material);
+      shell.position.y = 0.48;
+      const ridge = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.72, 0.82), new THREE.MeshStandardMaterial({ color: "#39423f", roughness: 0.96 }));
+      ridge.position.y = 0.72;
+      group.add(shell, ridge);
+      for (const side of [-1, 1]) for (const z of [-0.35, 0, 0.35]) {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.12, 0.12), material);
+        leg.position.set(side * 0.78, 0.24, z);
+        group.add(leg);
+      }
+    } else if (kind === "frostfang") {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.65, 0.62), material);
+      body.position.y = 0.68;
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.62, 0.58), material);
+      head.position.set(0, 0.78, -0.62);
+      const muzzle = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.25, 0.38), new THREE.MeshStandardMaterial({ color: "#d5e8e8", roughness: 0.8 }));
+      muzzle.position.set(0, 0.68, -0.98);
+      group.add(body, head, muzzle);
     } else {
       const torso = new THREE.Mesh(new THREE.BoxGeometry(2.7, 3.8, 1.8), material);
       torso.position.y = 2.3;
@@ -1109,8 +1272,11 @@ export class VoxelGameEngine implements SimulationTransport {
     const z = Math.round(this.player.position.z + Math.sin(angle) * distance);
     const y = this.findSurface(x, z);
     if (y === null || y <= this.manifest.settings.seaLevel) return;
-    const kind = Math.sin(x * 3.17 + z * 1.91 + this.manifest.seed) > 0 ? "boar" : "slime";
-    this.addMob(kind, new THREE.Vector3(x + 0.5, y + 1.01, z + 0.5), kind === "boar" ? 14 : 10, false);
+    const biome = biomeAt(x, z, this.manifest.settings);
+    const roll = Math.sin(x * 3.17 + z * 1.91 + this.manifest.seed);
+    const kind: MobKind = biome === "雪峰" ? "frostfang" : biome === "高地" && roll > -0.25 ? "stonebeetle" : roll > 0 ? "boar" : "slime";
+    const health = kind === "stonebeetle" ? 20 : kind === "frostfang" ? 16 : kind === "boar" ? 14 : 10;
+    this.addMob(kind, new THREE.Vector3(x + 0.5, y + 1.01, z + 0.5), health, false);
   }
 
   private spawnBoss(altar: Vec3) {
@@ -1128,20 +1294,21 @@ export class VoxelGameEngine implements SimulationTransport {
       mob.attackCooldown -= dt;
       const delta = playerPosition.clone().sub(mob.position);
       const distance = delta.length();
-      const aggressive = mob.kind === "boss" || mob.kind === "shardling" || mob.hostile || (night && this.manifest.settings.difficulty !== "peaceful");
+      const aggressive = mob.kind === "boss" || mob.kind === "shardling" || mob.hostile || ((night || mob.kind === "frostfang") && this.manifest.settings.difficulty !== "peaceful");
       if (mob.kind === "boss") {
         this.updateBoss(mob, distance, dt);
       } else if (aggressive && distance < 22) {
         delta.y = 0;
         if (delta.lengthSq() > 0.01) delta.normalize();
-        const speed = mob.kind === "shardling" ? 3.4 : mob.kind === "boar" ? 2.6 : 2.1;
+        const speed = mob.kind === "shardling" ? 3.4 : mob.kind === "frostfang" ? 3.25 : mob.kind === "boar" ? 2.6 : mob.kind === "stonebeetle" ? 1.55 : 2.1;
         mob.position.addScaledVector(delta, speed * dt);
         const surface = this.findSurface(Math.floor(mob.position.x), Math.floor(mob.position.z));
         if (surface !== null) mob.position.y += (surface + 1.01 - mob.position.y) * Math.min(1, dt * 8);
         mob.group.rotation.y = Math.atan2(delta.x, delta.z);
         if (distance < 1.65 && mob.attackCooldown <= 0) {
-          this.damagePlayer((mob.kind === "shardling" ? 2 : 3) * difficultyDamageMultiplier(this.manifest.settings.difficulty));
-          mob.attackCooldown = mob.kind === "boar" ? 1.2 : 1.55;
+          const damage = mob.kind === "stonebeetle" ? 5 : mob.kind === "frostfang" ? 4 : mob.kind === "shardling" ? 2 : 3;
+          this.damagePlayer(damage * difficultyDamageMultiplier(this.manifest.settings.difficulty));
+          mob.attackCooldown = mob.kind === "boar" ? 1.2 : mob.kind === "frostfang" ? 0.95 : mob.kind === "stonebeetle" ? 1.85 : 1.55;
         }
       }
       mob.group.position.copy(mob.position);
@@ -1213,13 +1380,15 @@ export class VoxelGameEngine implements SimulationTransport {
       this.player.inventory = addItem(this.player.inventory, "ancient_core", 1).inventory;
       this.player.xp += 120;
       this.player.quest = advanceQuest(this.player.quest, "boss_defeated");
+      this.unlockAchievement("guardian", "守卫终结者");
       this.toast("远古守卫崩解——你获得了远古岩心");
       this.emit({ type: "boss_changed", boss: { ...this.player.boss } });
     } else {
-      const drop: ItemId = mob.kind === "boar" ? "raw_meat" : mob.kind === "slime" ? "coal" : "stone";
-      this.player.inventory = addItem(this.player.inventory, drop, mob.kind === "boar" ? 2 : 1).inventory;
-      this.player.xp += mob.kind === "shardling" ? 6 : 4;
+      const drop: ItemId = mob.kind === "boar" || mob.kind === "frostfang" ? "raw_meat" : mob.kind === "slime" || mob.kind === "stonebeetle" ? "coal" : "stone";
+      this.player.inventory = addItem(this.player.inventory, drop, mob.kind === "boar" ? 2 : mob.kind === "stonebeetle" ? 2 : 1).inventory;
+      this.player.xp += mob.kind === "shardling" ? 6 : mob.kind === "stonebeetle" || mob.kind === "frostfang" ? 8 : 4;
       this.player.kills++;
+      if (this.player.kills === 1) this.unlockAchievement("first_blood", "第一次狩猎");
     }
     this.player.level = xpLevel(this.player.xp);
     this.removeMob(mob);
@@ -1242,12 +1411,43 @@ export class VoxelGameEngine implements SimulationTransport {
     this.mobs.delete(mob.id);
   }
 
+  private spawnBurst(position: THREE.Vector3, color: string, count: number) {
+    if (this.reducedEffects) count = Math.ceil(count * 0.45);
+    const positions = new Float32Array(count * 3);
+    const velocity = new Float32Array(count * 3);
+    for (let index = 0; index < count; index++) {
+      const offset = index * 3;
+      positions[offset] = position.x;
+      positions[offset + 1] = position.y;
+      positions[offset + 2] = position.z;
+      const angle = (index / count) * Math.PI * 2 + Math.random() * 0.5;
+      const speed = 1.2 + Math.random() * 2.1;
+      velocity[offset] = Math.cos(angle) * speed;
+      velocity[offset + 1] = 1.4 + Math.random() * 2.7;
+      velocity[offset + 2] = Math.sin(angle) * speed;
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const material = new THREE.PointsMaterial({ color, size: this.reducedEffects ? 0.08 : 0.13, transparent: true, opacity: 0.95, depthWrite: false });
+    const points = new THREE.Points(geometry, material);
+    this.scene.add(points);
+    this.effects.push({ points, velocity, life: 0.52, total: 0.52 });
+  }
+
   private damagePlayer(amount: number) {
     if (this.invulnerable > 0 || this.player.health <= 0) return;
-    this.player.health = Math.max(0, this.player.health - Math.max(1, Math.round(amount)));
+    let damage = Math.max(1, Math.round(amount));
+    if (this.player.armorDurability > 0) {
+      damage = Math.max(1, Math.round(damage * 0.65));
+      this.player.armorDurability = Math.max(0, this.player.armorDurability - Math.max(2, Math.ceil(amount * 1.5)));
+      if (this.player.armorDurability === 0) this.toast("锻铁护甲在冲击中破碎");
+    }
+    this.player.health = Math.max(0, this.player.health - damage);
     this.invulnerable = 0.35;
     this.tone(72, 0.12, 0.07);
-    if (!this.reducedEffects) this.camera.rotation.z += (Math.random() - 0.5) * 0.035;
+    this.onCombatFeedback("hurt", damage);
+    this.caption(`受到 ${damage} 点伤害`);
+    if (!this.reducedEffects) this.cameraShake = Math.max(this.cameraShake, 0.2);
     if (this.player.health <= 0) {
       this.controls.unlock();
       this.paused = true;
@@ -1281,6 +1481,13 @@ export class VoxelGameEngine implements SimulationTransport {
     }
   }
 
+  private unlockAchievement(id: string, label: string) {
+    if (this.player.achievements.includes(id)) return;
+    this.player.achievements.push(id);
+    this.toast(`成就解锁：${label}`);
+    this.tone(660, 0.12, 0.025);
+  }
+
   private openPanel(panel: GamePanel, station: Recipe["station"] = "hand") {
     this.currentStation = station;
     this.paused = true;
@@ -1292,9 +1499,15 @@ export class VoxelGameEngine implements SimulationTransport {
     if (!this.soundEnabled || this.audio) return;
     try {
       this.audio = new AudioContext();
+      this.masterGain = this.audio.createGain();
+      this.effectsGain = this.audio.createGain();
       this.musicGain = this.audio.createGain();
-      this.musicGain.gain.value = 0.018;
-      this.musicGain.connect(this.audio.destination);
+      this.masterGain.gain.value = this.deviceSettings.masterVolume;
+      this.effectsGain.gain.value = this.deviceSettings.effectsVolume;
+      this.musicGain.gain.value = 0.05 * this.deviceSettings.musicVolume;
+      this.effectsGain.connect(this.masterGain);
+      this.musicGain.connect(this.masterGain);
+      this.masterGain.connect(this.audio.destination);
       this.musicOsc = this.audio.createOscillator();
       this.musicOsc.type = "sine";
       this.musicOsc.frequency.value = 146;
@@ -1315,9 +1528,13 @@ export class VoxelGameEngine implements SimulationTransport {
     oscillator.frequency.value = frequency;
     gain.gain.setValueAtTime(volume, this.audio.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, this.audio.currentTime + duration);
-    oscillator.connect(gain).connect(this.audio.destination);
+    oscillator.connect(gain).connect(this.effectsGain ?? this.audio.destination);
     oscillator.start();
     oscillator.stop(this.audio.currentTime + duration);
+  }
+
+  private caption(message: string) {
+    if (this.deviceSettings.subtitles) this.onSubtitle(message);
   }
 
   private toast(message: string) {
@@ -1344,6 +1561,8 @@ export class VoxelGameEngine implements SimulationTransport {
       quality: this.quality,
       activeContainerKey: this.activeChestKey ?? undefined,
       activeContainer: this.activeChestKey ? this.player.containers[this.activeChestKey]?.map((slot) => ({ ...slot })) : undefined,
+      loadedChunks: this.chunks.size,
+      activeMobs: this.mobs.size,
     });
   }
 
@@ -1434,6 +1653,7 @@ export class VoxelGameEngine implements SimulationTransport {
     this.player.inventory = consumeSelected(this.player.inventory, slotIndex).inventory;
     this.player.placed++;
     this.progress("beacon_placed");
+    this.unlockAchievement("worldheart", "点亮世界之心");
     this.toast("岩心信标点亮了这片土地");
     this.emitSnapshot();
     return true;
@@ -1518,6 +1738,7 @@ export class VoxelGameEngine implements SimulationTransport {
     if (recipeId === "stone_pickaxe") this.progress("pickaxe_crafted");
     if (recipeId === "iron_ingot") this.progress("iron_smelted");
     if (recipeId === "core_key") this.progress("key_crafted");
+    if (recipeId === "iron_armor") this.unlockAchievement("blacksmith", "山火锻造师");
     this.toast(`制作完成：${result.recipe.name}`);
     this.tone(520, 0.08, 0.035);
     this.emitSnapshot();
@@ -1551,7 +1772,20 @@ export class VoxelGameEngine implements SimulationTransport {
 
   public setSound(enabled: boolean) {
     this.soundEnabled = enabled;
-    if (this.musicGain && this.audio) this.musicGain.gain.setTargetAtTime(enabled ? 0.018 : 0, this.audio.currentTime, 0.08);
+    if (this.masterGain && this.audio) this.masterGain.gain.setTargetAtTime(enabled ? this.deviceSettings.masterVolume : 0, this.audio.currentTime, 0.08);
+  }
+
+  public setDeviceSettings(settings: DeviceSettings) {
+    this.deviceSettings = structuredClone(settings);
+    this.reducedEffects = settings.reducedEffects;
+    this.controls.pointerSpeed = settings.mouseSensitivity;
+    this.camera.fov = settings.fov;
+    this.camera.updateProjectionMatrix();
+    if (this.audio) {
+      this.masterGain?.gain.setTargetAtTime(this.soundEnabled ? settings.masterVolume : 0, this.audio.currentTime, 0.08);
+      this.musicGain?.gain.setTargetAtTime(0.05 * settings.musicVolume, this.audio.currentTime, 0.08);
+      this.effectsGain?.gain.setTargetAtTime(settings.effectsVolume, this.audio.currentTime, 0.08);
+    }
   }
 
   public sendInput(frame: PlayerInputFrame) {
@@ -1611,6 +1845,12 @@ export class VoxelGameEngine implements SimulationTransport {
     this.controls.removeEventListener("unlock", this.handleUnlock);
     for (const chunk of this.chunks.values()) this.disposeChunk(chunk);
     for (const mob of [...this.mobs.values()]) this.removeMob(mob);
+    for (const burst of this.effects) {
+      this.scene.remove(burst.points);
+      burst.points.geometry.dispose();
+      (burst.points.material as THREE.Material).dispose();
+    }
+    this.effects = [];
     this.opaqueMaterial.dispose();
     this.cutoutMaterial.dispose();
     this.waterMaterial.dispose();

@@ -6,6 +6,7 @@ import {
   type PlayerSnapshot,
   type WorldManifest,
   type WorldRepository,
+  type WorldBackup,
   type WorldSession,
   type WorldSettings,
 } from "./types.ts";
@@ -58,7 +59,7 @@ export function normalizeWorldSettings(input: Partial<WorldSettings>): WorldSett
 function validManifest(input: unknown): input is WorldManifest {
   if (!input || typeof input !== "object") return false;
   const value = input as Partial<WorldManifest>;
-  return value.version === 1 && typeof value.id === "string" && typeof value.name === "string" &&
+  return (value.version === 1 || value.version === 2) && typeof value.id === "string" && typeof value.name === "string" &&
     typeof value.seed === "number" && Boolean(value.settings) && typeof value.createdAt === "number" && typeof value.lastPlayedAt === "number";
 }
 
@@ -66,6 +67,16 @@ function validPlayer(input: unknown): input is PlayerSnapshot {
   if (!input || typeof input !== "object") return false;
   const value = input as Partial<PlayerSnapshot>;
   return Boolean(value.position && value.spawn && Array.isArray(value.inventory) && value.inventory.length === 36 && value.quest && value.boss);
+}
+
+function migratedAchievements(player: PlayerSnapshot) {
+  const result = new Set(Array.isArray(player.achievements) ? player.achievements.filter((item): item is string => typeof item === "string") : []);
+  if ((player.kills ?? 0) > 0) result.add("first_blood");
+  if ((player.discoveredChunks?.length ?? 0) >= 12) result.add("pathfinder");
+  if ((player.armorDurability ?? 0) > 0) result.add("armored");
+  if (player.boss?.defeated) result.add("guardian");
+  if (player.quest?.step === "complete") result.add("worldheart");
+  return [...result].slice(0, 64);
 }
 
 export class IndexedDbWorldRepository implements WorldRepository {
@@ -105,7 +116,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       ? crypto.randomUUID()
       : `world-${now}-${Math.abs(settings.seed)}`;
     const manifest: WorldManifest = {
-      version: 1,
+      version: 2,
       id,
       name: settings.name,
       seed: settings.seed,
@@ -129,12 +140,15 @@ export class IndexedDbWorldRepository implements WorldRepository {
       : requestResult(patchStore.getAll());
     const [rawManifest, rawPlayer, rawPatches] = await Promise.all([manifestPromise, playerPromise, patchesPromise]);
     if (!validManifest(rawManifest) || !rawPlayer || !validPlayer((rawPlayer as { player?: unknown }).player)) return null;
-    const manifest = { ...rawManifest, settings: normalizeWorldSettings(rawManifest.settings) };
+    const manifest: WorldManifest = { ...rawManifest, version: 2, settings: normalizeWorldSettings(rawManifest.settings) };
     const storedPlayer = (rawPlayer as { player: PlayerSnapshot }).player;
     const player: PlayerSnapshot = {
       ...storedPlayer,
       containers: storedPlayer.containers && typeof storedPlayer.containers === "object" ? storedPlayer.containers : {},
       cropTimes: storedPlayer.cropTimes && typeof storedPlayer.cropTimes === "object" ? storedPlayer.cropTimes : {},
+      armorDurability: clamp(storedPlayer.armorDurability, 0, 180, 0),
+      achievements: migratedAchievements(storedPlayer),
+      tutorialStep: Math.round(clamp(storedPlayer.tutorialStep, 0, 12, 0)),
     };
     const patches = (rawPatches as ChunkPatch[]).filter((patch) => patch.worldId === id && typeof patch.key === "string" && Array.isArray(patch.edits));
     return { manifest, player, patches };
@@ -143,7 +157,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
   async saveWorld(manifest: WorldManifest, player: PlayerSnapshot, patches: ChunkPatch[]) {
     const db = await this.open();
     const tx = db.transaction([WORLD_STORE, PLAYER_STORE, PATCH_STORE], "readwrite");
-    const nextManifest = { ...manifest, name: manifest.settings.name, lastPlayedAt: Date.now() };
+    const nextManifest = { ...manifest, version: 2 as const, name: manifest.settings.name, lastPlayedAt: Date.now() };
     tx.objectStore(WORLD_STORE).put(nextManifest);
     tx.objectStore(PLAYER_STORE).put({ worldId: manifest.id, player });
     const patchStore = tx.objectStore(PATCH_STORE);
@@ -162,6 +176,47 @@ export class IndexedDbWorldRepository implements WorldRepository {
       if (Array.isArray(key) && key[0] === id) tx.objectStore(PATCH_STORE).delete(key);
     }
     await transactionDone(tx);
+  }
+
+  async exportWorld(id: string): Promise<WorldBackup> {
+    const session = await this.loadWorld(id);
+    if (!session) throw new Error("这个世界无法导出，存档可能已损坏");
+    return {
+      format: "cubefall-world-backup",
+      version: 2,
+      exportedAt: Date.now(),
+      manifest: { ...session.manifest, settings: { ...session.manifest.settings } },
+      player: structuredClone(session.player),
+      patches: session.patches.map((patch) => ({ ...patch, edits: patch.edits.map(([index, block]) => [index, block]) })),
+    };
+  }
+
+  async importWorld(input: unknown): Promise<WorldSession> {
+    if (!input || typeof input !== "object") throw new Error("备份文件格式无效");
+    const backup = input as Partial<WorldBackup>;
+    if (backup.format !== "cubefall-world-backup" || backup.version !== 2 || !validManifest(backup.manifest) || !validPlayer(backup.player) || !Array.isArray(backup.patches)) {
+      throw new Error("这不是受支持的《方界纪元》世界备份");
+    }
+    const now = Date.now();
+    const id = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `world-import-${now}`;
+    const settings = normalizeWorldSettings(backup.manifest.settings);
+    settings.name = `${settings.name}（导入）`.slice(0, 24);
+    const manifest: WorldManifest = { ...backup.manifest, version: 2, id, name: settings.name, settings, createdAt: now, lastPlayedAt: now };
+    const rawPlayer = backup.player;
+    const player: PlayerSnapshot = {
+      ...structuredClone(rawPlayer),
+      armorDurability: clamp(rawPlayer.armorDurability, 0, 180, 0),
+      achievements: migratedAchievements(rawPlayer),
+      tutorialStep: Math.round(clamp(rawPlayer.tutorialStep, 0, 12, 0)),
+      containers: rawPlayer.containers && typeof rawPlayer.containers === "object" ? structuredClone(rawPlayer.containers) : {},
+      cropTimes: rawPlayer.cropTimes && typeof rawPlayer.cropTimes === "object" ? { ...rawPlayer.cropTimes } : {},
+    };
+    const patches: ChunkPatch[] = backup.patches
+      .filter((patch): patch is ChunkPatch => Boolean(patch && typeof patch.key === "string" && Array.isArray(patch.edits)))
+      .slice(0, 20_000)
+      .map((patch) => ({ worldId: id, key: patch.key.slice(0, 48), updatedAt: now, edits: patch.edits.slice(0, 32_768) }));
+    await this.saveWorld(manifest, player, patches);
+    return { manifest, player, patches };
   }
 }
 

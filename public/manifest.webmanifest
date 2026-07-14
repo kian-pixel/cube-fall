@@ -1,0 +1,15 @@
+{
+  "name": "方界纪元 · 3D 第一人称方块生存",
+  "short_name": "方界纪元",
+  "description": "原创单人 3D 方块生存、建造与动作冒险游戏。",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0b1110",
+  "theme_color": "#1b2825",
+  "lang": "zh-CN",
+  "categories": ["games", "entertainment"],
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

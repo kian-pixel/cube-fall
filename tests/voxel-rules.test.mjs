@@ -27,6 +27,8 @@ import {
   BlockId,
   CHUNK_SIZE,
   DEFAULT_WORLD_SETTINGS,
+  DEFAULT_DEVICE_SETTINGS,
+  SAVE_SCHEMA_VERSION,
   WORLD_HEIGHT,
   blockIndex,
 } from "../app/voxel/types.ts";
@@ -64,6 +66,7 @@ test("advanced settings are clamped and structure sites are stable", () => {
   const sites = getStructureSites(settings);
   assert.equal(sites.length, 4);
   assert.equal(sites.filter((site) => site.kind === "ruin").length, 3);
+  assert.deepEqual(sites.filter((site) => site.kind === "ruin").map((site) => site.variant), ["watchtower", "grove", "quarry"]);
   assert.deepEqual(sites, getStructureSites(settings));
   assert.deepEqual(getStructureSites({ ...settings, structures: false }), []);
 });
@@ -136,6 +139,28 @@ test("crafting respects station, materials and level", () => {
   assert.equal(planks.ok, true);
   assert.equal(countItem(planks.inventory, "plank"), 4);
   assert.equal(canCraft({ id: "test", name: "test", icon: "", station: "workbench", inputs: {}, output: { id: "stone", count: 1 } }, planks.inventory, "hand", 1), false);
+});
+
+test("early-access recipes add healing, rations and a durable armor branch", () => {
+  let inventory = createInventory().map(() => ({ id: null, count: 0 }));
+  inventory = addItem(inventory, "leaves", 4).inventory;
+  inventory = addItem(inventory, "wheat", 2).inventory;
+  inventory = addItem(inventory, "iron_ingot", 8).inventory;
+  const bandages = craft("bandage", inventory, "hand", 2);
+  assert.equal(bandages.ok, true);
+  assert.equal(countItem(bandages.inventory, "bandage"), 2);
+  const armor = craft("iron_armor", bandages.inventory, "workbench", 2);
+  assert.equal(armor.ok, true);
+  assert.equal(armor.inventory.find((slot) => slot.id === "iron_armor")?.durability, 180);
+  assert.equal(ITEM_DEFINITIONS.travel_ration.food, 10);
+});
+
+test("save schema migrates forward without changing the database name", () => {
+  const player = createPlayer(DEFAULT_WORLD_SETTINGS);
+  assert.equal(SAVE_SCHEMA_VERSION, 2);
+  assert.equal(player.armorDurability, 0);
+  assert.deepEqual(player.achievements, []);
+  assert.equal(DEFAULT_DEVICE_SETTINGS.bindings.dodge, "ControlLeft");
 });
 
 test("quest progresses through ruins and into the guardian finale", () => {
