@@ -12,8 +12,12 @@ import {
   createInventory,
   createPlayer,
   damageSelectedTool,
+  grantBossReward,
+  grantRuinReward,
   recordRuin,
 } from "../app/voxel/game-rules.ts";
+import { findBossRestorePoint } from "../app/voxel/boss-restoration.ts";
+import { PatchSaveTracker } from "../app/voxel/patch-save-tracker.ts";
 import {
   generateChunk,
   getStructureSites,
@@ -187,4 +191,81 @@ test("boss phases and death penalty preserve quest equipment", () => {
   assert.equal(respawned.health, 20);
   assert.equal(countItem(respawned.inventory, "stone"), 15);
   assert.equal(countItem(respawned.inventory, "core_key"), 1);
+});
+
+test("an active guardian encounter survives death and can restore from an already-loaded altar", () => {
+  const player = createPlayer(DEFAULT_WORLD_SETTINGS);
+  player.boss = { active: true, defeated: false, health: 27, maxHealth: 120, phase: 3, altarSite: "core-temple" };
+  const respawned = applyDeathPenalty(player);
+  assert.deepEqual(respawned.boss, {
+    active: true,
+    defeated: false,
+    health: 120,
+    maxHealth: 120,
+    phase: 1,
+    altarSite: "core-temple",
+  });
+
+  const sites = [{ id: "core-temple", kind: "temple", x: 32, z: -16, radius: 12 }];
+  let altarChunkLoaded = false;
+  const readLoadedBlock = (x, y, z) => altarChunkLoaded && x === 32 && y === 19 && z === -16
+    ? BlockId.Altar
+    : undefined;
+  assert.equal(findBossRestorePoint(respawned.boss, sites, false, readLoadedBlock), null);
+  altarChunkLoaded = true;
+  assert.deepEqual(findBossRestorePoint(respawned.boss, sites, false, readLoadedBlock), { x: 32, y: 19, z: -16 });
+  assert.equal(findBossRestorePoint(respawned.boss, sites, true, readLoadedBlock), null);
+});
+
+test("one-time quest rewards do not commit while their required item cannot fit", () => {
+  const ruinPlayer = createPlayer(DEFAULT_WORLD_SETTINGS);
+  ruinPlayer.quest = { step: "find_ruins", ruinsFound: [], fragments: 0 };
+  ruinPlayer.inventory = Array.from({ length: 36 }, () => ({ id: "stone", count: 64 }));
+  const blockedRuin = grantRuinReward(ruinPlayer, "ruin-1");
+  assert.equal(blockedRuin.ok, false);
+  assert.deepEqual(blockedRuin.player.quest.ruinsFound, []);
+  assert.equal(countItem(blockedRuin.player.inventory, "rune_fragment"), 0);
+
+  ruinPlayer.inventory[0] = { id: "rune_fragment", count: 2 };
+  const claimedRuin = grantRuinReward(ruinPlayer, "ruin-1");
+  assert.equal(claimedRuin.ok, true);
+  assert.equal(countItem(claimedRuin.player.inventory, "rune_fragment"), 3);
+  assert.deepEqual(claimedRuin.player.quest.ruinsFound, ["ruin-1"]);
+
+  const bossPlayer = createPlayer(DEFAULT_WORLD_SETTINGS);
+  bossPlayer.quest = { step: "defeat_guardian", ruinsFound: ["ruin-1", "ruin-2", "ruin-3"], fragments: 3 };
+  bossPlayer.boss = { active: true, defeated: false, health: 1, maxHealth: 120, phase: 3, altarSite: "core-temple" };
+  bossPlayer.inventory = Array.from({ length: 36 }, () => ({ id: "stone", count: 64 }));
+  const blockedBoss = grantBossReward(bossPlayer);
+  assert.equal(blockedBoss.ok, false);
+  assert.equal(blockedBoss.player.boss.defeated, false);
+  assert.equal(blockedBoss.player.quest.step, "defeat_guardian");
+  assert.equal(countItem(blockedBoss.player.inventory, "ancient_core"), 0);
+
+  bossPlayer.inventory[35] = { id: null, count: 0 };
+  const defeatedBoss = grantBossReward(bossPlayer);
+  assert.equal(defeatedBoss.ok, true);
+  assert.equal(defeatedBoss.player.boss.defeated, true);
+  assert.equal(defeatedBoss.player.quest.step, "craft_beacon");
+  assert.equal(countItem(defeatedBoss.player.inventory, "ancient_core"), 1);
+});
+
+test("saving an older patch revision never clears edits made while persistence is pending", () => {
+  const tracker = new PatchSaveTracker();
+  tracker.markDirty("0,0");
+  tracker.markDirty("1,0");
+  const firstSave = tracker.capture([
+    { worldId: "world", key: "0,0", edits: [[1, BlockId.Stone]], updatedAt: 1 },
+  ]);
+
+  tracker.markDirty("0,0");
+  tracker.acknowledge(firstSave);
+  assert.deepEqual(new Set(tracker.dirtyKeys()), new Set(["0,0", "1,0"]));
+
+  const secondSave = tracker.capture([
+    { worldId: "world", key: "0,0", edits: [[1, BlockId.Dirt]], updatedAt: 2 },
+    { worldId: "world", key: "1,0", edits: [[2, BlockId.Grass]], updatedAt: 2 },
+  ]);
+  tracker.acknowledge(secondSave);
+  assert.deepEqual(tracker.dirtyKeys(), []);
 });

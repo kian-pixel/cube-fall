@@ -72,6 +72,39 @@ test("rejects malformed worlds instead of loading partial data", () => {
   assert.equal(decodeSave({ world: "broken" }), null);
 });
 
+test("preserves timestamp entity ids and repairs duplicate mob and drop ids", () => {
+  const save = createNewSave(generateWorld());
+  const timestampA = 1_725_000_000_001;
+  const timestampB = 1_725_000_000_002;
+  const baseMob = createDefaultMobs()[0];
+  save.mobs = [
+    { ...baseMob, id: timestampA },
+    { ...baseMob, id: timestampB, x: baseMob.x + 1 },
+    { ...baseMob, id: timestampA, x: baseMob.x + 2 },
+  ];
+  save.drops = [
+    { id: timestampA, x: 12, y: 12, item: "slime_gel", amount: 1, bob: 0 },
+    { id: timestampB, x: 13, y: 13, item: "raw_meat", amount: 1, bob: 0 },
+    { id: timestampA, x: 14, y: 14, item: "coal", amount: 1, bob: 0 },
+  ];
+
+  const decoded = decodeSave(JSON.parse(JSON.stringify(save)));
+  assert.ok(decoded);
+  const mobIds = decoded.save.mobs.map((mob) => mob.id);
+  const dropIds = decoded.save.drops.map((drop) => drop.id);
+  assert.deepEqual(mobIds.slice(0, 2), [timestampA, timestampB]);
+  assert.deepEqual(dropIds.slice(0, 2), [timestampA, timestampB]);
+  assert.equal(new Set(mobIds).size, mobIds.length);
+  assert.equal(new Set(dropIds).size, dropIds.length);
+
+  const mobsAfterKill = decoded.save.mobs.filter((mob) => mob.id !== timestampA);
+  const dropsAfterPickup = decoded.save.drops.filter((drop) => drop.id !== timestampA);
+  assert.equal(mobsAfterKill.length, decoded.save.mobs.length - 1);
+  assert.equal(dropsAfterPickup.length, decoded.save.drops.length - 1);
+  assert.ok(mobsAfterKill.some((mob) => mob.id === timestampB));
+  assert.ok(dropsAfterPickup.some((drop) => drop.id === timestampB));
+});
+
 test("crafts tools, campfires and beds with real inventory costs", () => {
   const pick = craftItem("pick", inventory(), tools());
   assert.equal(pick.ok, true);
@@ -133,6 +166,22 @@ test("places and recovers all functional world objects", () => {
   const save = createNewSave(generateWorld());
   save.world[8][8].object = "campfire";
   assert.equal(decodeSave(save).save.world[8][8].object, "campfire");
+});
+
+test("placing an ordinary block clears ore metadata across save reloads", () => {
+  const ore = { height: 5, terrain: "stone", ore: true, oreType: "iron" };
+  const placed = placeItem(ore, "dirt", { ...inventory(), dirt: 1 });
+  assert.equal(placed.ok, true);
+  assert.equal(placed.tile.ore, false);
+  assert.equal(placed.tile.oreType, undefined);
+
+  const save = createNewSave(generateWorld());
+  save.world[8][8] = placed.tile;
+  const decoded = decodeSave(JSON.parse(JSON.stringify(save)));
+  assert.ok(decoded);
+  assert.equal(decoded.save.world[8][8].ore, undefined);
+  assert.equal(decoded.save.world[8][8].oreType, undefined);
+  assert.equal(decoded.save.world[8][8].terrain, "dirt");
 });
 
 test("stone swords deal extra damage, lose durability and kill mobs", () => {

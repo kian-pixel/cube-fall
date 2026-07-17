@@ -11,7 +11,20 @@ import {
 import { worldRepository } from "./voxel/storage";
 import { getStructureSites } from "./voxel/generation";
 import {
-  DEFAULT_WORLD_SETTINGS,
+  getBrowserStorage,
+  loadDeviceSettings,
+  persistDeviceSettings,
+  readStorage,
+  REDUCED_EFFECTS_KEY,
+  writeStorage,
+} from "./device-settings";
+import {
+  createWorldFormSettings,
+  getPauseMenuMode,
+  leaveAfterSuccessfulSave,
+  WorldSaveQueue,
+} from "./world-session";
+import {
   DEFAULT_DEVICE_SETTINGS,
   type ControlAction,
   type DeviceSettings,
@@ -48,22 +61,6 @@ const ACHIEVEMENTS = [
   ["worldheart", "点亮世界之心", "放置岩心信标"],
 ] as const;
 
-function normalizeDeviceSettings(input: Partial<DeviceSettings> | null): DeviceSettings {
-  const value = input ?? {};
-  const clamp = (number: unknown, min: number, max: number, fallback: number) => typeof number === "number" && Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
-  return {
-    fov: clamp(value.fov, 60, 100, DEFAULT_DEVICE_SETTINGS.fov),
-    mouseSensitivity: clamp(value.mouseSensitivity, 0.3, 1.8, DEFAULT_DEVICE_SETTINGS.mouseSensitivity),
-    masterVolume: clamp(value.masterVolume, 0, 1, DEFAULT_DEVICE_SETTINGS.masterVolume),
-    musicVolume: clamp(value.musicVolume, 0, 1, DEFAULT_DEVICE_SETTINGS.musicVolume),
-    effectsVolume: clamp(value.effectsVolume, 0, 1, DEFAULT_DEVICE_SETTINGS.effectsVolume),
-    subtitles: value.subtitles !== false,
-    highContrast: value.highContrast === true,
-    reducedEffects: value.reducedEffects === true,
-    bindings: { ...DEFAULT_DEVICE_SETTINGS.bindings, ...(value.bindings ?? {}) },
-  };
-}
-
 function keyLabel(code: string) {
   return code.replace(/^Key/, "").replace(/^Digit/, "").replace("Control", "Ctrl ").replace("Shift", "Shift ").replace("Arrow", "方向 ");
 }
@@ -93,20 +90,14 @@ function weatherLabel(weather: UiSnapshot["weather"]) {
   return weather === "storm" ? "雷暴" : weather === "rain" ? "细雨" : weather === "snow" ? "飘雪" : "晴朗";
 }
 
-function createFormSettings(worldCount: number): WorldSettings {
-  return {
-    ...DEFAULT_WORLD_SETTINGS,
-    name: `方界世界 ${worldCount + 1}`,
-    seed: Math.floor(Math.random() * 2_000_000_000),
-  };
-}
-
 export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<VoxelGameEngine | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const subtitleTimerRef = useRef<number | null>(null);
+  const saveQueueRef = useRef<WorldSaveQueue | null>(null);
+  if (saveQueueRef.current == null) saveQueueRef.current = new WorldSaveQueue();
   const importInputRef = useRef<HTMLInputElement>(null);
   const [screen, setScreen] = useState<Screen>("menu");
   const [worlds, setWorlds] = useState<WorldManifest[]>([]);
@@ -117,16 +108,18 @@ export default function Home() {
   const [toast, setToast] = useState("");
   const [loading, setLoading] = useState(true);
   const [engineReady, setEngineReady] = useState(false);
+  const [engineError, setEngineError] = useState("");
   const [storageError, setStorageError] = useState("");
   const [webglAvailable, setWebglAvailable] = useState(true);
   const [quality, setQuality] = useState<GraphicsQuality>("auto");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [deviceSettings, setDeviceSettings] = useState<DeviceSettings>(() => ({ ...DEFAULT_DEVICE_SETTINGS, bindings: { ...DEFAULT_DEVICE_SETTINGS.bindings } }));
+  const [deviceSettingsInitialized, setDeviceSettingsInitialized] = useState(false);
   const [menuModal, setMenuModal] = useState<"about" | "settings" | null>(null);
   const [rebinding, setRebinding] = useState<ControlAction | null>(null);
   const [combatFeedback, setCombatFeedback] = useState<{ kind: "hit" | "hurt"; value: number } | null>(null);
   const [subtitle, setSubtitle] = useState("");
-  const [settings, setSettings] = useState<WorldSettings>(() => createFormSettings(0));
+  const [settings, setSettings] = useState<WorldSettings>(() => createWorldFormSettings(0));
   const [seedInput, setSeedInput] = useState(String(settings.seed));
   const [swapSource, setSwapSource] = useState<number | null>(null);
   const [qaEnabled, setQaEnabled] = useState(false);
@@ -142,7 +135,6 @@ export default function Home() {
       setLoading(true);
       const list = await worldRepository.listWorlds();
       setWorlds(list);
-      setSettings((current) => current.name === DEFAULT_WORLD_SETTINGS.name ? createFormSettings(list.length) : current);
       setStorageError("");
     } catch (error) {
       setStorageError(error instanceof Error ? error.message : "无法读取本地世界");
@@ -151,35 +143,41 @@ export default function Home() {
     }
   }, []);
 
-  const saveCurrentWorld = useCallback(async () => {
+  const saveCurrentWorld = useCallback((): Promise<boolean> => {
     const engine = engineRef.current;
-    if (!engine) return;
-    try {
-      await worldRepository.saveWorld(engine.getManifest(), engine.getSnapshot(), engine.getPatches(false));
-      engine.markSaved();
-      showToast("世界已保存");
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "世界保存失败");
-    }
+    return saveQueueRef.current!.enqueue(
+      engine,
+      (manifest, player, patches) => worldRepository.saveWorld(manifest, player, patches),
+    ).then((result) => {
+      if (result.ok) {
+        if (!result.skipped) showToast("世界已保存");
+        return true;
+      }
+      showToast(result.error instanceof Error ? result.error.message : "世界保存失败");
+      return false;
+    });
   }, [showToast]);
 
   useEffect(() => {
     const initialization = window.setTimeout(() => {
       const canvas = document.createElement("canvas");
       setWebglAvailable(Boolean(canvas.getContext("webgl2")));
-      const savedQuality = localStorage.getItem("cubefall-graphics-quality") as GraphicsQuality | null;
+      const storage = getBrowserStorage();
+      const savedQuality = readStorage(storage, "cubefall-graphics-quality") as GraphicsQuality | null;
       if (savedQuality && ["auto", "low", "medium", "high"].includes(savedQuality)) setQuality(savedQuality);
+      let prefersReducedMotion = false;
       try {
-        const savedDevice = localStorage.getItem("cubefall-device-settings-v1");
-        const normalized = normalizeDeviceSettings(savedDevice ? JSON.parse(savedDevice) as Partial<DeviceSettings> : null);
-        if (localStorage.getItem("cubefall-reduced-effects") === "on" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) normalized.reducedEffects = true;
-        setDeviceSettings(normalized);
+        prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       } catch {
-        setDeviceSettings({ ...DEFAULT_DEVICE_SETTINGS, bindings: { ...DEFAULT_DEVICE_SETTINGS.bindings } });
+        // Some embedded browsers expose matchMedia but do not permit querying it.
       }
-      setSoundEnabled(localStorage.getItem("cubefall-sound") !== "off");
+      setDeviceSettings(loadDeviceSettings(storage, prefersReducedMotion));
+      setDeviceSettingsInitialized(true);
+      setSoundEnabled(readStorage(storage, "cubefall-sound") !== "off");
       setQaEnabled(import.meta.env.DEV && new URLSearchParams(window.location.search).get("qa") === "boss");
-      if ("serviceWorker" in navigator && import.meta.env.PROD) void navigator.serviceWorker.register("/sw.js");
+      if ("serviceWorker" in navigator && import.meta.env.PROD) {
+        void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+      }
       void loadWorldList();
     }, 0);
     return () => window.clearTimeout(initialization);
@@ -190,6 +188,7 @@ export default function Home() {
     let cancelled = false;
     let engine: VoxelGameEngine | null = null;
     setEngineReady(false);
+    setEngineError("");
     void import("./voxel/engine").then(({ VoxelGameEngine }) => {
       if (cancelled || !canvasRef.current) return;
       engine = new VoxelGameEngine({
@@ -222,7 +221,10 @@ export default function Home() {
       engineRef.current = engine;
       setEngineReady(true);
     }).catch((error) => {
-      showToast(error instanceof Error ? `3D 世界启动失败：${error.message}` : "3D 世界启动失败");
+      if (cancelled) return;
+      const message = error instanceof Error ? `3D 世界启动失败：${error.message}` : "3D 世界启动失败";
+      setEngineError(message);
+      showToast(message);
       setOverlay("pause");
     });
     return () => {
@@ -250,9 +252,9 @@ export default function Home() {
   }, [saveCurrentWorld, session]);
 
   useEffect(() => {
-    localStorage.setItem("cubefall-device-settings-v1", JSON.stringify(deviceSettings));
+    persistDeviceSettings(getBrowserStorage(), deviceSettings, deviceSettingsInitialized);
     engineRef.current?.setDeviceSettings(deviceSettings);
-  }, [deviceSettings]);
+  }, [deviceSettings, deviceSettingsInitialized]);
 
   useEffect(() => {
     if (!rebinding) return;
@@ -283,6 +285,13 @@ export default function Home() {
     setOverlay("intro");
     setSwapSource(null);
   }, []);
+
+  const startCreatingWorld = () => {
+    const nextSettings = createWorldFormSettings(worlds.length);
+    setSettings(nextSettings);
+    setSeedInput(String(nextSettings.seed));
+    setScreen("create");
+  };
 
   const createWorld = async () => {
     if (!webglAvailable) return;
@@ -319,31 +328,32 @@ export default function Home() {
   };
 
   const leaveWorld = async () => {
-    await saveCurrentWorld();
-    setSession(null);
-    setSnapshot(null);
-    setOverlay(null);
-    setScreen("menu");
-    await loadWorldList();
+    await leaveAfterSuccessfulSave(saveCurrentWorld, async () => {
+      setSession(null);
+      setSnapshot(null);
+      setOverlay(null);
+      setScreen("menu");
+      await loadWorldList();
+    });
   };
 
   const chooseQuality = (next: GraphicsQuality) => {
     setQuality(next);
-    localStorage.setItem("cubefall-graphics-quality", next);
+    writeStorage(getBrowserStorage(), "cubefall-graphics-quality", next);
     engineRef.current?.setGraphicsPreference(next);
   };
 
   const toggleSound = () => {
     const next = !soundEnabled;
     setSoundEnabled(next);
-    localStorage.setItem("cubefall-sound", next ? "on" : "off");
+    writeStorage(getBrowserStorage(), "cubefall-sound", next ? "on" : "off");
     engineRef.current?.setSound(next);
   };
 
   const toggleReducedEffects = () => {
     const next = !deviceSettings.reducedEffects;
     setDeviceSettings((current) => ({ ...current, reducedEffects: next }));
-    localStorage.setItem("cubefall-reduced-effects", next ? "on" : "off");
+    writeStorage(getBrowserStorage(), REDUCED_EFFECTS_KEY, next ? "on" : "off");
     showToast(next ? "已减少屏幕震动与动态效果" : "已恢复完整动态效果");
   };
 
@@ -423,6 +433,7 @@ export default function Home() {
 
   const selectedSlot = snapshot?.inventory[snapshot.selectedSlot];
   const bossVisible = snapshot?.boss.active || snapshot?.boss.defeated;
+  const pauseMenuMode = getPauseMenuMode(engineReady, engineError);
   const hasQaBeacon = snapshot?.inventory.some((slot) => slot.id === "core_beacon") ?? false;
   const objectiveMarker = useMemo(() => {
     if (!session || !snapshot || !session.manifest.settings.structures) return null;
@@ -485,7 +496,7 @@ export default function Home() {
                     ))}
                   </div>
                 ) : <div className="empty-world"><span>◇</span><strong>还没有 3D 世界</strong><small>创建你的第一片大陆</small></div>}
-                <button className="gold-button" disabled={!webglAvailable || loading} onClick={() => setScreen("create")}>＋ 创建新世界</button>
+                <button className="gold-button" disabled={!webglAvailable || loading} onClick={startCreatingWorld}>＋ 创建新世界</button>
                 <button className="import-world-button" onClick={() => importInputRef.current?.click()}>⇧ 导入世界备份</button>
                 <input ref={importInputRef} type="file" hidden accept=".json,.cubefall" onChange={(event) => void importWorld(event.target.files?.[0])}/>
                 <a className="legacy-button" href="/legacy">游玩经典等距版 <span>保留 V2–V5 存档</span></a>
@@ -654,20 +665,30 @@ export default function Home() {
           {overlay === "pause" && (
             <div className="game-overlay soft-game-overlay">
               <div className="pause-card-3d glass-panel">
-                <p className="menu-kicker">WORLD PAUSED</p><h2>篝火旁休息片刻</h2>
-                <button className="gold-button" onClick={closeOverlayAndResume}>返回世界</button>
-                <button onClick={() => void saveCurrentWorld()}>保存世界</button>
-                <div className="pause-settings">
-                  <span>画质</span>
-                  <div>{(["auto", "low", "medium", "high"] as GraphicsQuality[]).map((item) => <button key={item} className={quality === item ? "active" : ""} onClick={() => chooseQuality(item)}>{QUALITY_LABELS[item]}</button>)}</div>
-                </div>
-                <button onClick={toggleSound}>{soundEnabled ? "关闭音乐与音效" : "开启音乐与音效"}</button>
-                <button onClick={toggleReducedEffects}>{deviceSettings.reducedEffects ? "恢复完整动态效果" : "减少屏幕震动"}</button>
-                <button onClick={() => setOverlay("guide")}>生存指南、图鉴与成就</button>
-                <button onClick={() => setOverlay("settings")}>完整设备与无障碍设置</button>
-                <button onClick={() => void toggleFullscreen()}>切换全屏</button>
-                <small className="runtime-diagnostics">已载入 {snapshot?.loadedChunks ?? 0} 区块 · 活跃生物 {snapshot?.activeMobs ?? 0} · {snapshot?.fps ?? 0} FPS</small>
-                <button className="danger-line" onClick={() => void leaveWorld()}>保存并返回主菜单</button>
+                {pauseMenuMode === "startup_failed" ? (
+                  <>
+                    <p className="menu-kicker">STARTUP INTERRUPTED</p><h2>3D 世界未能启动</h2>
+                    <p>{engineError || "渲染引擎尚未准备完成，请返回主菜单后重试。"}</p>
+                    <button className="gold-button" onClick={() => void leaveWorld()}>返回主菜单</button>
+                  </>
+                ) : (
+                  <>
+                    <p className="menu-kicker">WORLD PAUSED</p><h2>篝火旁休息片刻</h2>
+                    <button className="gold-button" onClick={closeOverlayAndResume}>返回世界</button>
+                    <button onClick={() => void saveCurrentWorld()}>保存世界</button>
+                    <div className="pause-settings">
+                      <span>画质</span>
+                      <div>{(["auto", "low", "medium", "high"] as GraphicsQuality[]).map((item) => <button key={item} className={quality === item ? "active" : ""} onClick={() => chooseQuality(item)}>{QUALITY_LABELS[item]}</button>)}</div>
+                    </div>
+                    <button onClick={toggleSound}>{soundEnabled ? "关闭音乐与音效" : "开启音乐与音效"}</button>
+                    <button onClick={toggleReducedEffects}>{deviceSettings.reducedEffects ? "恢复完整动态效果" : "减少屏幕震动"}</button>
+                    <button onClick={() => setOverlay("guide")}>生存指南、图鉴与成就</button>
+                    <button onClick={() => setOverlay("settings")}>完整设备与无障碍设置</button>
+                    <button onClick={() => void toggleFullscreen()}>切换全屏</button>
+                    <small className="runtime-diagnostics">已载入 {snapshot?.loadedChunks ?? 0} 区块 · 活跃生物 {snapshot?.activeMobs ?? 0} · {snapshot?.fps ?? 0} FPS</small>
+                    <button className="danger-line" onClick={() => void leaveWorld()}>保存并返回主菜单</button>
+                  </>
+                )}
               </div>
             </div>
           )}

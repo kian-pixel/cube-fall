@@ -123,6 +123,17 @@ function count(value: unknown, fallback = 0) {
   return Math.max(0, Math.floor(clamp(value, 0, 9999, fallback)));
 }
 
+function uniqueEntityId(value: unknown, fallback: number, usedIds: Set<number>) {
+  const requested = Math.floor(clamp(value, 1, Number.MAX_SAFE_INTEGER, fallback));
+  let id = requested;
+  if (usedIds.has(id)) {
+    id = Math.max(1, Math.floor(fallback));
+    while (usedIds.has(id)) id += 1;
+  }
+  usedIds.add(id);
+  return id;
+}
+
 export function seededNoise(x: number, y: number, seed: number) {
   const n = Math.sin(x * 12.9898 + y * 78.233 + seed * 0.1337) * 43758.5453;
   return n - Math.floor(n);
@@ -268,6 +279,7 @@ function normalizeProgression(input: unknown): ProgressionState {
 function sanitizeMobs(input: unknown): MobState[] {
   if (!Array.isArray(input)) return createDefaultMobs();
   const mobs: MobState[] = [];
+  const usedIds = new Set<number>();
   for (const entry of input.slice(0, 12)) {
     if (!entry || typeof entry !== "object") continue;
     const source = entry as Record<string, unknown>;
@@ -275,7 +287,7 @@ function sanitizeMobs(input: unknown): MobState[] {
     const maxHealth = kind === "boar" ? 5 : 4;
     const health = Math.round(clamp(source.health, 1, maxHealth, maxHealth));
     mobs.push({
-      id: count(source.id, mobs.length + 1),
+      id: uniqueEntityId(source.id, mobs.length + 1, usedIds),
       x: clamp(source.x, 2, WORLD_SIZE - 3, 10 + mobs.length),
       y: clamp(source.y, 2, WORLD_SIZE - 3, 10 + mobs.length),
       dx: clamp(source.dx, -1, 1, 0.15), dy: clamp(source.dy, -1, 1, 0.12),
@@ -288,12 +300,13 @@ function sanitizeMobs(input: unknown): MobState[] {
 
 function sanitizeDrops(input: unknown): WorldDrop[] {
   if (!Array.isArray(input)) return [];
+  const usedIds = new Set<number>();
   return input.slice(0, 30).flatMap((entry, index) => {
     if (!entry || typeof entry !== "object") return [];
     const source = entry as Record<string, unknown>;
     if (!itemSet.has(String(source.item))) return [];
     return [{
-      id: count(source.id, index + 1), x: clamp(source.x, 1, WORLD_SIZE - 2, 20), y: clamp(source.y, 1, WORLD_SIZE - 2, 20),
+      id: uniqueEntityId(source.id, index + 1, usedIds), x: clamp(source.x, 1, WORLD_SIZE - 2, 20), y: clamp(source.y, 1, WORLD_SIZE - 2, 20),
       item: source.item as ItemId, amount: Math.max(1, count(source.amount, 1)), bob: 0,
     }];
   });
@@ -464,7 +477,7 @@ export function placeItem(tile: Tile, selected: ItemId, inventory: Inventory) {
   if (!BLOCK_IDS.includes(selected as BlockId)) return { ok: false, tile, inventory, message: "当前物品不能放置" };
   if (inventory[selected] <= 0) return { ok: false, tile, inventory, message: "方块数量不足" };
   if (tile.height >= 7) return { ok: false, tile, inventory, message: "这里已经达到高度上限" };
-  return { ok: true, tile: { ...tile, height: tile.height + 1, terrain: selected as BlockId, tree: false, ore: false }, inventory: { ...inventory, [selected]: inventory[selected] - 1 }, message: "放置了方块" };
+  return { ok: true, tile: { ...tile, height: tile.height + 1, terrain: selected as BlockId, tree: false, ore: false, oreType: undefined }, inventory: { ...inventory, [selected]: inventory[selected] - 1 }, message: "放置了方块" };
 }
 
 export function attackMob(mob: MobState, selected: ItemId, inventory: Inventory, tool: ToolState) {

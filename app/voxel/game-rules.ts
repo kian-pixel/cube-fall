@@ -279,6 +279,45 @@ export function recordRuin(quest: QuestState, siteId: string) {
   return { ...quest, ruinsFound, fragments, step };
 }
 
+export function grantRuinReward(player: PlayerSnapshot, siteId: string) {
+  if (player.quest.ruinsFound.includes(siteId)) return { ok: false as const, reason: "claimed" as const, player };
+  const fragment = addItem(player.inventory, "rune_fragment", 1);
+  if (fragment.remaining > 0) return { ok: false as const, reason: "inventory_full" as const, player };
+
+  let inventory = fragment.inventory;
+  inventory = addItem(inventory, "iron_ingot", 2).inventory;
+  inventory = addItem(inventory, "apple", 2).inventory;
+  const xp = player.xp + 14;
+  return {
+    ok: true as const,
+    player: {
+      ...player,
+      inventory,
+      quest: recordRuin(player.quest, siteId),
+      xp,
+      level: xpLevel(xp),
+    },
+  };
+}
+
+export function grantBossReward(player: PlayerSnapshot) {
+  const core = addItem(player.inventory, "ancient_core", 1);
+  if (core.remaining > 0) return { ok: false as const, reason: "inventory_full" as const, player };
+
+  const xp = player.xp + 120;
+  return {
+    ok: true as const,
+    player: {
+      ...player,
+      inventory: core.inventory,
+      boss: { ...player.boss, active: false, defeated: true, health: 0, phase: 0 as const },
+      quest: advanceQuest(player.quest, "boss_defeated"),
+      xp,
+      level: xpLevel(xp),
+    },
+  };
+}
+
 export function createBossState(difficulty: Difficulty): BossState {
   const maxHealth = difficulty === "hard" ? 150 : difficulty === "peaceful" ? 90 : 120;
   return { active: false, defeated: false, health: maxHealth, maxHealth, phase: 0 };
@@ -318,7 +357,9 @@ export function applyDeathPenalty(player: PlayerSnapshot) {
     health: 20, hunger: 12, stamina: 100, inventory,
     containers: Object.fromEntries(Object.entries(player.containers).map(([key, slots]) => [key, slots.map((slot) => ({ ...slot }))])),
     cropTimes: { ...player.cropTimes },
-    boss: player.boss.defeated ? player.boss : { ...player.boss, active: false, health: player.boss.maxHealth, phase: 0 as const },
+    boss: player.boss.defeated
+      ? { ...player.boss }
+      : { ...player.boss, health: player.boss.maxHealth, phase: player.boss.active ? 1 as const : 0 as const },
   };
 }
 

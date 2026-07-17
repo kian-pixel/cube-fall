@@ -16,15 +16,18 @@ import {
   damageSelectedTool,
   difficultyDamageMultiplier,
   difficultyHungerMultiplier,
+  grantBossReward,
+  grantRuinReward,
   itemForBlock,
   miningSeconds,
-  recordRuin,
   removeItem,
   xpLevel,
   type Recipe,
 } from "./game-rules";
+import { findBossRestorePoint } from "./boss-restoration";
 import { biomeAt, getStructureSites, isBreakable, isCollidable } from "./generation";
 import { ATLAS_COLUMNS, ATLAS_ROWS, type ChunkMeshData, type MeshLayer } from "./mesher";
+import { PatchSaveTracker } from "./patch-save-tracker";
 import { playerAabbCollides, voxelRaycast } from "./physics";
 import {
   BlockId,
@@ -212,7 +215,8 @@ export class VoxelGameEngine implements SimulationTransport {
   private loadQueue: Array<{ cx: number; cz: number }> = [];
   private requestId = 0;
   private patchMaps = new Map<string, Map<number, BlockId>>();
-  private dirtyPatches = new Set<string>();
+  private patchSaveTracker = new PatchSaveTracker();
+  private atlasTexture: THREE.Texture;
   private opaqueMaterial: THREE.MeshStandardMaterial;
   private cutoutMaterial: THREE.MeshStandardMaterial;
   private waterMaterial: THREE.MeshPhysicalMaterial;
@@ -299,10 +303,10 @@ export class VoxelGameEngine implements SimulationTransport {
     this.onSubtitle = options.onSubtitle;
     for (const patch of options.patches) this.patchMaps.set(patch.key, new Map(patch.edits));
 
-    const atlas = makeAtlasTexture();
-    this.opaqueMaterial = new THREE.MeshStandardMaterial({ map: atlas, roughness: 0.88, metalness: 0.02 });
-    this.cutoutMaterial = new THREE.MeshStandardMaterial({ map: atlas, roughness: 0.82, alphaTest: 0.18, side: THREE.DoubleSide });
-    this.waterMaterial = new THREE.MeshPhysicalMaterial({ map: atlas, color: "#75bcd8", transparent: true, opacity: 0.58, roughness: 0.22, metalness: 0.04, transmission: 0.05, depthWrite: false });
+    this.atlasTexture = makeAtlasTexture();
+    this.opaqueMaterial = new THREE.MeshStandardMaterial({ map: this.atlasTexture, roughness: 0.88, metalness: 0.02 });
+    this.cutoutMaterial = new THREE.MeshStandardMaterial({ map: this.atlasTexture, roughness: 0.82, alphaTest: 0.18, side: THREE.DoubleSide });
+    this.waterMaterial = new THREE.MeshPhysicalMaterial({ map: this.atlasTexture, color: "#75bcd8", transparent: true, opacity: 0.58, roughness: 0.22, metalness: 0.04, transmission: 0.05, depthWrite: false });
     this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: this.quality !== "low", powerPreference: "high-performance" });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -805,6 +809,7 @@ export class VoxelGameEngine implements SimulationTransport {
       chunk.lights = this.createChunkLights(chunk);
       this.chunks.set(key, chunk);
       if (!this.spawnPlaced && this.initialPlayerWasNew && key === "0,0") this.placeInitialSpawn();
+      this.restoreActiveBossIfReady();
       this.pumpChunkQueue();
       return;
     }
@@ -913,7 +918,7 @@ export class VoxelGameEngine implements SimulationTransport {
       this.patchMaps.set(key, patch);
     }
     patch.set(index, block);
-    this.dirtyPatches.add(key);
+    this.patchSaveTracker.markDirty(key);
     this.requestRemesh(chunk);
     this.refreshChunkLights(chunk);
     const lx = modulo(wx, CHUNK_SIZE);
@@ -1104,12 +1109,9 @@ export class VoxelGameEngine implements SimulationTransport {
       return this.openPanel("inventory");
     }
     if (this.player.quest.ruinsFound.includes(site.id)) return this.toast("遗迹宝箱已经空了");
-    this.player.quest = recordRuin(this.player.quest, site.id);
-    this.player.inventory = addItem(this.player.inventory, "rune_fragment", 1).inventory;
-    this.player.inventory = addItem(this.player.inventory, "iron_ingot", 2).inventory;
-    this.player.inventory = addItem(this.player.inventory, "apple", 2).inventory;
-    this.player.xp += 14;
-    this.player.level = xpLevel(this.player.xp);
+    const reward = grantRuinReward(this.player, site.id);
+    if (!reward.ok) return this.toast("背包已满，请先腾出空间再领取岩心符文");
+    this.player = reward.player;
     this.toast(`发现 ${site.id.replace("ruin-", "第")} 座遗迹 · 获得岩心符文`);
     this.emit({ type: "quest_changed", quest: { ...this.player.quest, ruinsFound: [...this.player.quest.ruinsFound] } });
   }
@@ -1279,12 +1281,39 @@ export class VoxelGameEngine implements SimulationTransport {
     this.addMob(kind, new THREE.Vector3(x + 0.5, y + 1.01, z + 0.5), health, false);
   }
 
-  private spawnBoss(altar: Vec3) {
-    const health = this.player.boss.maxHealth;
+  private spawnBoss(altar: Vec3, requestedHealth = this.player.boss.maxHealth) {
+    const maxHealth = Math.max(1, this.player.boss.maxHealth);
+    const health = Math.max(1, Math.min(maxHealth, requestedHealth));
     const boss = this.addMob("boss", new THREE.Vector3(altar.x + 4.5, altar.y + 1, altar.z + 0.5), health, true);
-    this.player.boss = { ...this.player.boss, active: true, health, phase: 1, altarSite: "core-temple" };
+    boss.maxHealth = maxHealth;
+    this.player.boss = {
+      ...this.player.boss,
+      active: true,
+      health,
+      maxHealth,
+      phase: bossPhase(health, maxHealth),
+      altarSite: this.player.boss.altarSite ?? "core-temple",
+    };
     boss.attackCooldown = 2.2;
     this.emit({ type: "boss_changed", boss: { ...this.player.boss } });
+  }
+
+  private restoreActiveBossIfReady() {
+    const restorePoint = findBossRestorePoint(
+      this.player.boss,
+      getStructureSites(this.manifest.settings),
+      [...this.mobs.values()].some((mob) => mob.kind === "boss"),
+      (wx, y, wz) => {
+        const cx = floorDiv(wx, CHUNK_SIZE);
+        const cz = floorDiv(wz, CHUNK_SIZE);
+        const key = chunkKey(cx, cz);
+        if (!this.desiredChunks.has(key)) return undefined;
+        const chunk = this.chunks.get(key);
+        if (!chunk) return undefined;
+        return chunk.blocks[blockIndex(modulo(wx, CHUNK_SIZE), y, modulo(wz, CHUNK_SIZE))] as BlockId;
+      },
+    );
+    if (restorePoint) this.spawnBoss(restorePoint, this.player.boss.health);
   }
 
   private updateMobs(dt: number) {
@@ -1373,13 +1402,18 @@ export class VoxelGameEngine implements SimulationTransport {
 
   private killMob(mob: MobRuntime) {
     if (mob.kind === "boss") {
-      this.player.boss = { ...this.player.boss, active: false, defeated: true, health: 0, phase: 0 };
+      const reward = grantBossReward(this.player);
+      if (!reward.ok) {
+        mob.health = 1;
+        this.player.boss = { ...this.player.boss, active: true, defeated: false, health: 1, phase: 3 };
+        this.toast("背包已满，请腾出一格后再给守卫最后一击");
+        this.emit({ type: "boss_changed", boss: { ...this.player.boss } });
+        return;
+      }
+      this.player = reward.player;
       for (const summoned of [...this.mobs.values()]) {
         if (summoned.kind === "shardling") this.removeMob(summoned);
       }
-      this.player.inventory = addItem(this.player.inventory, "ancient_core", 1).inventory;
-      this.player.xp += 120;
-      this.player.quest = advanceQuest(this.player.quest, "boss_defeated");
       this.unlockAchievement("guardian", "守卫终结者");
       this.toast("远古守卫崩解——你获得了远古岩心");
       this.emit({ type: "boss_changed", boss: { ...this.player.boss } });
@@ -1676,6 +1710,7 @@ export class VoxelGameEngine implements SimulationTransport {
     for (const mob of [...this.mobs.values()]) if (mob.kind === "boss" || mob.kind === "shardling") this.removeMob(mob);
     this.paused = false;
     this.refreshDesiredChunks(true);
+    this.restoreActiveBossIfReady();
     this.toast("你在重生点醒来，部分普通材料遗落在旅途中");
     void this.enterPointerLock();
   }
@@ -1813,17 +1848,18 @@ export class VoxelGameEngine implements SimulationTransport {
   }
 
   public getPatches(all = false): ChunkPatch[] {
-    const keys = all ? [...this.patchMaps.keys()] : [...this.dirtyPatches];
-    return keys.map((key) => ({
+    const keys = all ? [...this.patchMaps.keys()] : this.patchSaveTracker.dirtyKeys();
+    const patches = keys.map((key) => ({
       worldId: this.manifest.id,
       key,
       edits: [...(this.patchMaps.get(key)?.entries() ?? [])],
       updatedAt: Date.now(),
     }));
+    return this.patchSaveTracker.capture(patches);
   }
 
-  public markSaved() {
-    this.dirtyPatches.clear();
+  public markSaved(patches: readonly ChunkPatch[] = []) {
+    this.patchSaveTracker.acknowledge(patches);
   }
 
   public getManifest() {
@@ -1833,6 +1869,7 @@ export class VoxelGameEngine implements SimulationTransport {
   public destroy() {
     this.destroyed = true;
     cancelAnimationFrame(this.animation);
+    this.renderer.setAnimationLoop(null);
     this.controls.unlock();
     this.worker.terminate();
     this.resizeObserver.disconnect();
@@ -1843,6 +1880,7 @@ export class VoxelGameEngine implements SimulationTransport {
     window.removeEventListener("keyup", this.handleKeyUp);
     this.controls.removeEventListener("lock", this.handleLock);
     this.controls.removeEventListener("unlock", this.handleUnlock);
+    this.controls.dispose();
     for (const chunk of this.chunks.values()) this.disposeChunk(chunk);
     for (const mob of [...this.mobs.values()]) this.removeMob(mob);
     for (const burst of this.effects) {
@@ -1851,9 +1889,20 @@ export class VoxelGameEngine implements SimulationTransport {
       (burst.points.material as THREE.Material).dispose();
     }
     this.effects = [];
+    this.scene.remove(this.rain);
+    this.rain.geometry.dispose();
+    (this.rain.material as THREE.Material).dispose();
+    this.camera.remove(this.toolView);
+    this.toolView.traverse((child) => {
+      if (!(child instanceof THREE.Mesh)) return;
+      child.geometry.dispose();
+      if (Array.isArray(child.material)) child.material.forEach((material) => material.dispose());
+      else child.material.dispose();
+    });
     this.opaqueMaterial.dispose();
     this.cutoutMaterial.dispose();
     this.waterMaterial.dispose();
+    this.atlasTexture.dispose();
     this.renderer.dispose();
     if (this.musicOsc) this.musicOsc.stop();
     if (this.audio && this.audio.state !== "closed") void this.audio.close();
